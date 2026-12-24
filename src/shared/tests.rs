@@ -1132,7 +1132,7 @@ fn stores_what_was_kept_once_redis_answers_again() {
 }
 
 #[test]
-fn keeps_values_while_the_script_is_refused() {
+fn keeps_values_while_the_script_is_refused_and_drops_refused_writes() {
     let mut redis = Redis::new();
     let random = |n: u8| format!("{:016x}", RandomState::new().hash_one(n));
     let (name, password) = (random(0), random(1));
@@ -1150,11 +1150,17 @@ fn keeps_values_while_the_script_is_refused() {
     metrics.flush();
     let kept = format!("could not store shared metrics yet: {REFUSED}");
     assert_eq!(reports(&metrics), [kept]);
-    redis.run::<()>(&["ACL", "SETUSER", &name, "+script"]);
+    metrics.guard().0.reporter.seen.lock().unwrap().clear();
+    redis.run::<()>(&["ACL", "SETUSER", &name, "+script", "-evalsha"]);
+    jobs.inc([]);
+    metrics.flush();
+    let dropped = format!("dropped values of metric [app_jobs_total]: {REFUSED}");
+    assert_eq!(reports(&metrics), [dropped]);
+    redis.run::<()>(&["ACL", "SETUSER", &name, "+evalsha"]);
     jobs.inc([]);
     metrics.flush();
     redis.run::<()>(&["ACL", "DELUSER", &name]);
-    assert_eq!(redis.total("[]").unwrap(), "2");
+    assert_eq!(redis.total("[]").unwrap(), "1");
 }
 
 #[test]
@@ -1251,7 +1257,8 @@ fn accepted_series_keep_counting_while_redis_is_down() {
         jobs.inc([&n.to_string()]);
         assert!(held(&metrics) <= 4);
     }
-    let full = "metric [app_jobs_total] has reached its limit of 2 series";
+    let full =
+        "dropped a new series of metric [app_jobs_total]: it has reached its limit of 2 series";
     assert!(reports(&metrics).contains(&full.to_owned()));
     for _ in 0..1000 {
         jobs.inc(["a"]);
@@ -1326,7 +1333,8 @@ fn keeps_what_is_recorded_while_a_batch_is_sent() {
     jobs.inc(["c"]);
     assert_eq!(waiting(&metrics.guard().0, a), Some(5.0));
     assert_eq!(held(&metrics), 2);
-    let full = "metric [app_jobs_total] has reached its limit of 2 series";
+    let full =
+        "dropped a new series of metric [app_jobs_total]: it has reached its limit of 2 series";
     assert_eq!(reports(&metrics), [full]);
 
     release.send(()).unwrap();
@@ -1525,6 +1533,31 @@ fn the_thread_ends_when_the_last_handle_is_dropped_during_a_check() {
 }
 
 #[test]
+fn the_thread_ends_while_redis_stays_silent() {
+    let mut redis = Redis::new();
+    let proxy = proxy(false);
+    let metrics = redis.metrics(&proxy.url, |mut shared| {
+        shared.timeout = Shared::new("").timeout;
+        shared
+    });
+    let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
+    jobs.inc([]);
+    metrics.flush();
+    assert_eq!(redis.total("[]").unwrap(), "1");
+    let buffer = Arc::downgrade(&metrics.guard().0);
+    let reporter = metrics.guard().0.reporter.clone();
+    proxy.blocked.store(true, Ordering::SeqCst);
+    jobs.inc([]);
+    takes_at_most(LONGEST_WAIT, || drop((jobs, metrics)));
+    assert!(buffer.upgrade().is_some());
+    within(Duration::from_secs(10), || buffer.upgrade().is_none());
+    let seen: Vec<_> = reporter.seen.lock().unwrap().keys().cloned().collect();
+    let lost = "dropped shared metrics: lost the connection to Redis: timed out";
+    assert_eq!(seen, [lost]);
+    proxy.blocked.store(false, Ordering::SeqCst);
+}
+
+#[test]
 fn uses_the_shared_limits_and_default_labels() {
     let mut redis = Redis::new();
     let shared = Shared::new(&redis_url())
@@ -1550,7 +1583,8 @@ fn uses_the_shared_limits_and_default_labels() {
     assert_eq!(fields, BTreeMap::from([expected]));
     let hash = redis.key(":counter:app_runs_total");
     assert_eq!(redis.run::<u64>(&["HLEN", &hash]), 3);
-    let full = "metric [app_jobs_total] has reached its limit of 1 series";
+    let full =
+        "dropped a new series of metric [app_jobs_total]: it has reached its limit of 1 series";
     assert_eq!(reports(&metrics), [full]);
 }
 

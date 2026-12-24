@@ -127,8 +127,9 @@ sent once it answers again.
 
 Some values can still be lost:
 
-- If the connection breaks while a group of up to 200 series is being sent, that group may have
-  arrived. It is dropped and not sent again, so an outage can make the totals too low, never too high.
+- If the connection breaks while a group of up to 200 series is being sent, or the answer takes
+  longer than a second, that group may have arrived. It is dropped and not sent again, so an outage
+  can make the totals too low, never too high.
 - Values that Redis refuses are dropped, for example when it is out of memory.
 - What is still in memory when the process ends is lost.
 

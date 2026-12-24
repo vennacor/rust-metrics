@@ -245,11 +245,11 @@ impl Buffer {
                 Outcome::Stored => None,
                 Outcome::Limit => Some(full(&entry.metric)),
                 Outcome::Differs => Some(format!(
-                    "metric [{name}] differs from the stored definition"
+                    "dropped values of metric [{name}]: it differs from the stored definition"
                 )),
                 Outcome::Layout(reason) => Some(dropped(&reason)),
                 Outcome::Failed(reason) => {
-                    Some(format!("metric [{name}] could not be stored: {reason}"))
+                    Some(format!("dropped values of metric [{name}]: {reason}"))
                 }
             };
             let counted = problem.is_none() && entry.metric.limit > 0;
@@ -289,7 +289,7 @@ fn dropped(reason: &str) -> String {
 
 fn full(metric: &SharedMetric) -> String {
     format!(
-        "metric [{}] has reached its limit of {} series",
+        "dropped a new series of metric [{}]: it has reached its limit of {} series",
         metric.name, metric.limit
     )
 }
@@ -395,7 +395,7 @@ impl SharedInstrument {
             )),
             Err(Refused::NoThread) => self
                 .reporter
-                .report("the thread that stores shared metrics could not start".to_owned()),
+                .report(dropped("the thread that stores them could not start")),
         }
     }
 }
