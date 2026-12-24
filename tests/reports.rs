@@ -1,12 +1,17 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Once;
+use std::sync::{Mutex, Once, mpsc};
+use std::thread;
+use std::time::Duration;
 
 use tracing::field::{Field, Visit};
 use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Level, Metadata, Subscriber};
-use vennacor_metrics::Metrics;
+use vennacor_metrics::prometheus::Registry;
+use vennacor_metrics::prometheus::core::{Collector, Desc};
+use vennacor_metrics::prometheus::proto::MetricFamily;
+use vennacor_metrics::{Counter, Metrics};
 
 thread_local! {
     static EVENTS: RefCell<Vec<(String, Level, String)>> = const { RefCell::new(Vec::new()) };
@@ -154,4 +159,60 @@ fn a_subscriber_can_record_and_make_mistakes() {
     assert_eq!(MISTAKES.get(), 2);
     let text = metrics.render().unwrap();
     assert!(text.contains("app_events_total 2\n"), "{text}");
+}
+
+struct Failing {
+    metrics: Metrics,
+    jobs: Counter<0>,
+    defined: Mutex<mpsc::Sender<()>>,
+}
+
+impl Collector for Failing {
+    fn desc(&self) -> Vec<&Desc> {
+        Vec::new()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        let metrics = self.metrics.clone();
+        let defined = self.defined.lock().unwrap().clone();
+        thread::spawn(move || {
+            metrics.counter("new_total", "New", []).inc([]);
+            defined.send(()).unwrap();
+        });
+        // Long enough for the definition to reach the registry, which waits for this scrape.
+        thread::sleep(Duration::from_millis(200));
+        self.jobs.inc_by([], -1.0);
+        Vec::new()
+    }
+}
+
+#[test]
+fn a_subscriber_can_record_during_a_scrape_while_another_thread_defines() {
+    lenient();
+    let registry = Registry::new();
+    let metrics = Metrics::builder("app")
+        .strict(false)
+        .registry(registry.clone())
+        .build()
+        .unwrap();
+    metrics.counter("events_total", "Events", []);
+    let (defined, wait_for_defined) = mpsc::channel();
+    registry
+        .register(Box::new(Failing {
+            metrics: metrics.clone(),
+            jobs: metrics.counter("jobs_total", "Jobs", []),
+            defined: Mutex::new(defined),
+        }))
+        .unwrap();
+
+    let (rendered, wait_for_rendered) = mpsc::channel();
+    let scraped = metrics.clone();
+    thread::spawn(move || {
+        RECORDING.set(Some(scraped.clone()));
+        scraped.render().unwrap();
+        rendered.send(MISTAKES.get()).unwrap();
+    });
+    let limit = Duration::from_secs(10);
+    assert_eq!(wait_for_rendered.recv_timeout(limit), Ok(1));
+    assert_eq!(wait_for_defined.recv_timeout(limit), Ok(()));
 }

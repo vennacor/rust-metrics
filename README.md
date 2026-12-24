@@ -116,8 +116,9 @@ let metrics = Metrics::builder("mailer")
     .expect("valid metrics settings");
 ```
 
-A collector of your own in that registry must use handles created earlier. It must not define metrics
-while it collects.
+A collector of your own in that registry must use handles created earlier. Nothing may define a new
+metric on its thread while it collects, or the scrape hangs. That includes a `tracing` subscriber
+that records metrics: define its metrics before the first scrape.
 
 ## Testing
 

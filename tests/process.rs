@@ -1,8 +1,8 @@
 #![cfg(target_os = "linux")]
 
 use vennacor_metrics::Metrics;
-use vennacor_metrics::prometheus::Registry;
 use vennacor_metrics::prometheus::process_collector::ProcessCollector;
+use vennacor_metrics::prometheus::{Gauge, Registry};
 
 fn samples(text: &str, name: &str) -> usize {
     text.lines()
@@ -33,6 +33,19 @@ fn keeps_the_process_metrics_a_registry_already_has() {
     let text = metrics.render().unwrap();
 
     assert_eq!(samples(&text, "process_cpu_seconds_total"), 1, "{text}");
+}
+
+#[test]
+fn refuses_a_registry_with_another_metric_of_a_process_metrics_name() {
+    let registry = Registry::new();
+    let threads = Gauge::new("process_threads", "Threads").unwrap();
+    registry.register(Box::new(threads)).unwrap();
+    let refused = Metrics::builder("app")
+        .registry(registry)
+        .process_metrics()
+        .build();
+
+    assert!(refused.is_err());
 }
 
 #[test]

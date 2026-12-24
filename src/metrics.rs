@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use prometheus::proto::MetricType;
 use prometheus::{Registry, TextEncoder};
@@ -60,16 +60,15 @@ impl Builder {
 
     /// Adds the memory, CPU, thread and file descriptor metrics of this process, without the
     /// namespace. They exist only on Linux; elsewhere this does nothing.
-    /// It adds nothing if the registry already has a process metric's name, and
-    /// [`Builder::build`] may then fail.
+    /// [`Builder::build`] fails if the registry has another metric with the name of one of them.
     pub fn process_metrics(mut self) -> Self {
         self.process_metrics = true;
         self
     }
 
     /// Uses an existing registry, so the app's own `prometheus` metrics are rendered too.
-    /// A collector of the app's own must use handles created earlier, and not define metrics while
-    /// it collects.
+    /// A collector of the app's own must use handles created earlier. Nothing may define a metric on
+    /// its thread while it collects, such as a `tracing` subscriber that records metrics.
     pub fn registry(mut self, registry: Registry) -> Self {
         self.registry = registry;
         self
@@ -113,6 +112,7 @@ impl Builder {
             registry: self.registry,
             reporter: Arc::new(Reporter::new(self.strict)),
             instruments: Mutex::default(),
+            defining: Mutex::default(),
             calls: self.calls,
         })))
     }
@@ -122,12 +122,20 @@ impl Builder {
 fn add_process_metrics(registry: &Registry) -> Result<(), Error> {
     use prometheus::process_collector::ProcessCollector;
 
-    match registry.register(Box::new(ProcessCollector::for_self())) {
-        Ok(()) | Err(prometheus::Error::AlreadyReg) => Ok(()),
-        Err(_) => Err(Error(
-            "the registry has another metric with the name of a process metric".to_owned(),
-        )),
+    static ADDING: Mutex<()> = Mutex::new(());
+    let _adding = ADDING.lock().unwrap_or_else(PoisonError::into_inner);
+
+    let register = || registry.register(Box::new(ProcessCollector::for_self()));
+    if register().is_ok() {
+        return Ok(());
     }
+    // `AlreadyReg` does not tell a present collector from a single taken name; `unregister` does.
+    registry
+        .unregister(Box::new(ProcessCollector::for_self()))
+        .and_then(|()| register())
+        .map_err(|_| {
+            Error("the registry has another metric with the name of a process metric".to_owned())
+        })
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -142,6 +150,7 @@ struct Inner {
     registry: Registry,
     reporter: Arc<Reporter>,
     instruments: Mutex<HashMap<String, Defined>>,
+    defining: Mutex<()>,
     calls: Option<Arc<Calls>>,
 }
 
@@ -231,12 +240,8 @@ impl Metrics {
     pub fn flush(&self) {}
 
     pub(crate) fn label_names(&self, name: &str) -> Option<Vec<String>> {
-        let instruments = self
-            .0
-            .instruments
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        instruments
+        self.0
+            .instruments()
             .get(name)
             .map(|defined| defined.definition.labels.clone())
     }
@@ -282,19 +287,15 @@ impl Inner {
             &self.defaults,
             buckets.to_vec(),
         )?;
-        let different = || format!("metric [{name}] is already defined differently");
-
-        let mut instruments = self
-            .instruments
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(defined) = instruments.get(name) {
-            if !defined.definition.matches(&definition) {
-                return Err(different());
-            }
-            return Arc::downcast(defined.instrument.clone()).map_err(|_| different());
+        if let Some(found) = self.find(name, &definition) {
+            return found;
         }
 
+        // `register` waits for a running scrape, which may need `instruments` to finish.
+        let _defining = self.defining.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(found) = self.find(name, &definition) {
+            return found;
+        }
         let reporter = self.reporter.clone();
         let instrument = Instrument::new(definition.clone(), reporter, self.calls.clone())
             .map_err(|_| format!("metric [{name}] could not be created"))?;
@@ -302,7 +303,7 @@ impl Inner {
         self.registry
             .register(Box::new(Exported(instrument.clone())))
             .map_err(|_| format!("the registry already has a metric with the name of [{name}]"))?;
-        instruments.insert(
+        self.instruments().insert(
             name.to_owned(),
             Defined {
                 definition,
@@ -310,5 +311,25 @@ impl Inner {
             },
         );
         Ok(instrument)
+    }
+
+    fn find<S: Series>(
+        &self,
+        name: &str,
+        definition: &Definition,
+    ) -> Option<Result<Arc<Instrument<S>>, String>> {
+        let instruments = self.instruments();
+        let defined = instruments.get(name)?;
+        let same = defined.definition.matches(definition);
+        let found = Arc::downcast(defined.instrument.clone())
+            .ok()
+            .filter(|_| same);
+        Some(found.ok_or_else(|| format!("metric [{name}] is already defined differently")))
+    }
+
+    fn instruments(&self) -> MutexGuard<'_, HashMap<String, Defined>> {
+        self.instruments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }
