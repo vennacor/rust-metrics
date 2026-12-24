@@ -245,6 +245,10 @@ fake.assert_incremented_by("jobs_total", &[("queue", "mail")], 1.0);
 Give names without the namespace. Give any of the metric's labels, or `&[]` to match every series. An
 assertion about a metric or label that does not exist fails.
 
+## Demo
+
+[`demo/`](demo/README.md) is a Django shop and a Rust worker that add up one counter through Redis.
+
 ## License
 
 MIT. See the `LICENSE` file.

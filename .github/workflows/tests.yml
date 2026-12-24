@@ -68,3 +68,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: rustup target add aarch64-apple-darwin
       - run: cargo check --target aarch64-apple-darwin --locked
+
+  demo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --manifest-path demo/Cargo.toml --all --check
+      - run: cargo clippy --manifest-path demo/Cargo.toml --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --manifest-path demo/Cargo.toml --workspace --locked
+      - run: docker compose -f demo/docker-compose.yml up -d --build --wait
+      - run: python3 demo/check.py
+      - run: docker compose -f demo/docker-compose.yml logs
+        if: failure()
+      - run: docker compose -f demo/docker-compose.yml down -v
+        if: always()
