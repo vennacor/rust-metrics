@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::error::Error;
 use std::mem;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
-use prometheus::{Gauge, HistogramVec, TEXT_FORMAT, TextEncoder};
-use prometheus::{register_gauge, register_histogram_vec};
+use prometheus::{Gauge, HistogramVec, Registry, TEXT_FORMAT, TextEncoder};
+use prometheus::{register_gauge_with_registry, register_histogram_vec_with_registry};
 use redis::{Client, Connection, ConnectionLike, Pipeline};
 use serde_json::json;
 use tiny_http::{Header, Response, Server};
@@ -15,6 +15,8 @@ use crate::connect;
 
 const ENVIRONMENT: &str = "demo";
 const JOB_SECONDS_BUCKETS: [f64; 3] = [0.01, 0.1, 1.0];
+
+type Sent = Result<(), Box<dyn Error + Send + Sync>>;
 
 #[derive(Default)]
 pub struct Seconds {
@@ -82,6 +84,7 @@ impl Totals {
 }
 
 pub struct WorkerMetrics {
+    registry: Registry,
     client: Client,
     connection: Mutex<Option<Connection>>,
     pub totals: Mutex<Totals>,
@@ -91,16 +94,27 @@ pub struct WorkerMetrics {
 
 impl WorkerMetrics {
     pub fn new(client: Client) -> prometheus::Result<Self> {
+        let registry = Registry::new();
+        #[cfg(target_os = "linux")]
+        registry.register(Box::new(
+            prometheus::process_collector::ProcessCollector::for_self(),
+        ))?;
         Ok(Self {
             client,
             connection: Mutex::default(),
             totals: Mutex::default(),
-            busy: register_gauge!("worker_busy", "Whether a job is running")?,
-            mail_seconds: register_histogram_vec!(
+            busy: register_gauge_with_registry!(
+                "worker_busy",
+                "Whether a job is running",
+                registry
+            )?,
+            mail_seconds: register_histogram_vec_with_registry!(
                 "worker_mail_seconds",
                 "Time to send a mail",
-                &["provider"]
+                &["provider"],
+                registry
             )?,
+            registry,
         })
     }
 
@@ -123,18 +137,20 @@ impl WorkerMetrics {
         thread::spawn(move || {
             loop {
                 thread::sleep(Duration::from_secs(1));
-                metrics.flush();
+                report(metrics.send());
             }
         });
     }
 
-    pub fn flush(&self) {
-        if let Err(error) = self.send() {
-            eprintln!("could not send the shared metrics: {error}");
-        }
+    pub fn flush(self: &Arc<Self>) {
+        let metrics = self.clone();
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || sender.send(metrics.send()));
+        let sent = receiver.recv_timeout(Duration::from_secs(1));
+        report(sent.unwrap_or_else(|error| Err(error.into())));
     }
 
-    fn send(&self) -> Result<(), Box<dyn Error + Send + Sync>> {
+    fn send(&self) -> Sent {
         let mut kept = self.connection.lock().unwrap();
         if self.totals.lock().unwrap().is_empty() {
             return Ok(());
@@ -148,22 +164,29 @@ impl WorkerMetrics {
         *kept = Some(connection);
         Ok(())
     }
+
+    pub fn serve(&self, port: u16) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let server = Server::http(("0.0.0.0", port))?;
+        let content_type =
+            Header::from_bytes("Content-Type", TEXT_FORMAT).map_err(|()| "invalid content type")?;
+        let registry = self.registry.clone();
+        thread::spawn(move || {
+            for request in server.incoming_requests() {
+                let response = match TextEncoder::new().encode_to_string(&registry.gather()) {
+                    Ok(text) => Response::from_string(text).with_header(content_type.clone()),
+                    Err(error) => Response::from_string(error.to_string()).with_status_code(500),
+                };
+                if let Err(error) = request.respond(response) {
+                    eprintln!("could not answer a scrape: {error}");
+                }
+            }
+        });
+        Ok(())
+    }
 }
 
-pub fn serve(port: u16) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let server = Server::http(("0.0.0.0", port))?;
-    let content_type =
-        Header::from_bytes("Content-Type", TEXT_FORMAT).map_err(|()| "invalid content type")?;
-    thread::spawn(move || {
-        for request in server.incoming_requests() {
-            let response = match TextEncoder::new().encode_to_string(&prometheus::gather()) {
-                Ok(text) => Response::from_string(text).with_header(content_type.clone()),
-                Err(error) => Response::from_string(error.to_string()).with_status_code(500),
-            };
-            if let Err(error) = request.respond(response) {
-                eprintln!("could not answer a scrape: {error}");
-            }
-        }
-    });
-    Ok(())
+fn report(sent: Sent) {
+    if let Err(error) = sent {
+        eprintln!("could not send the shared metrics: {error}");
+    }
 }

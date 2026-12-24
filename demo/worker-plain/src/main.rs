@@ -96,7 +96,7 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
     let client = Client::open(url.as_str())?;
     let metrics = Arc::new(WorkerMetrics::new(client.clone())?);
     metrics.send_every_second();
-    metrics::serve(9100)?;
+    metrics.serve(9100)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(SIGTERM, stop.clone())?;
@@ -113,23 +113,25 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
 
     #[test]
     fn a_job_is_counted_by_its_result() {
-        let client = Client::open("redis://127.0.0.1/").unwrap();
-        let metrics = WorkerMetrics::new(client).unwrap();
+        for (fail, result) in [(false, "done"), (true, "failed")] {
+            let client = Client::open("redis://127.0.0.1/").unwrap();
+            let metrics = WorkerMetrics::new(client).unwrap();
 
-        handle(&Job { id: 1, fail: false }, &metrics);
-        handle(&Job { id: 2, fail: true }, &metrics);
+            handle(&Job { id: 1, fail }, &metrics);
 
-        let totals = metrics.totals.lock().unwrap();
-        let count = |result: &str| totals.jobs[&("mail".to_owned(), result.to_owned())];
-        assert_eq!(totals.jobs.len(), 2);
-        assert_eq!((count("done"), count("failed")), (1, 1));
-        assert_eq!(totals.job_seconds["mail"].buckets.iter().sum::<u64>(), 2);
-        let mails = metrics.mail_seconds.with_label_values(&["ses"]);
-        assert_eq!(mails.get_sample_count(), 2);
-        assert_eq!(metrics.busy.get(), 0.0);
+            let totals = metrics.totals.lock().unwrap();
+            let labels = ("mail".to_owned(), result.to_owned());
+            assert_eq!(totals.jobs, HashMap::from([(labels, 1)]));
+            assert_eq!(totals.job_seconds["mail"].buckets.iter().sum::<u64>(), 1);
+            let mails = metrics.mail_seconds.with_label_values(&["ses"]);
+            assert_eq!(mails.get_sample_count(), 1);
+            assert_eq!(metrics.busy.get(), 0.0);
+        }
     }
 }

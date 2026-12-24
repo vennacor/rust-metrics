@@ -8,7 +8,8 @@ A small shop in two languages that counts into the same metrics:
   counts the result.
 - `worker-plain/` is the same Rust program without this library, to compare the two.
 
-Django and the worker both write `shop_jobs_total` to Redis, so Django's one `/metrics` page has the totals of both.
+Django and the worker both write `shop_jobs_total` to Redis, so Django's one `/metrics` page has the
+totals of both.
 
 ## Run it
 
@@ -70,12 +71,13 @@ docker compose -f demo/docker-compose.yml up -d --build --wait
 
 | | `worker`, with the library | `worker-plain`, without it |
 | --- | --- | --- |
-| Lines of metrics code | 80 (65 + 15) | 167 (152 + 15) |
+| Lines of metrics code | 80 (65 + 15) | 188 (173 + 15) |
 | Crates it builds | 78 | 70 |
 | Wrong number of labels, shared metric | Does not compile | Does not compile |
 | Wrong number of labels, local metric | Does not compile | Panics when it records, and the worker exits. The test finds it |
-| Redis is down | Jobs are not held up. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | Jobs are not held up. Counts stay in memory until it can connect again. A batch that fails halfway is dropped |
-| How it is tested | `handle` with the library's fake, no Redis | `handle`, then it reads its own totals, no Redis |
+| Redis is down | Jobs are not held up. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | Jobs are not held up. While it cannot connect, counts stay in memory. They are lost only if the worker stops first |
+| Redis answers but refuses the write, for example when it is out of memory | The refused counts are dropped. Each series is stored completely or not at all | That batch is dropped. If only some of its commands fail, it is stored in part |
+| How it is tested | `handle` with the library's fake, no Redis. The library tests its own writes to Redis | `handle`, then it reads its own totals, no Redis. The writes to Redis are tested only by `check.py` on the full stack |
 
 ### How the lines are counted
 
@@ -95,6 +97,16 @@ done
 The plain worker connects with the job loop's `connect` function. Both workers have it in `main.rs`,
 so it is not counted.
 
+The library itself is 1,833 lines, counted the same way: not blank, without tests, but with its
+doc comments. Someone has to maintain them, but an app does not write them:
+
+```bash
+find src -name '*.rs' ! -name tests.rs -exec awk '
+  FNR == 1 { tests = 0 }
+  /^#\[cfg\(test\)\]/ { getline; tests = /\{/; next }
+  !tests && NF' {} + | wc -l
+```
+
 The crates, without the worker itself:
 
 ```bash
@@ -110,13 +122,13 @@ done
   another layout version. The plain worker does not look and adds its values anyway.
 - It ties the label names to the number of values. In the plain worker both are written by hand in
   `pipeline`. If they do not match, a wrong series ends up in Redis and nothing reports it.
-- It limits the number of series. The plain worker has no limit. That is safe here because its label
-  values are fixed, but not with a label like a user id.
+- It limits the number of series of a shared metric, though not of a local one. The plain worker has
+  no limit at all. That is safe here because its label values are fixed, but not with a label like a
+  user id.
 - It writes any label text the way the other languages do: cut to 200 characters, with `/` and
   letters like `é` escaped. The plain worker is only right for simple text like `mail`.
-- It reports bad values, such as one that is not a number, and does not send them.
-- `flush()` waits at most one second. In the plain worker it waits for Redis timeouts of one second
-  each, which can add up to a few seconds.
+- It checks values, for example that one is a number. In a release build it reports a bad one and
+  does not send it. In a debug build it panics, so that a test finds it.
 - It reports each problem at most once an hour. The plain worker prints a line for every failed send.
 - One more shared metric is one more definition. In the plain worker it is also a field, a method and
   a block in `pipeline`.
@@ -127,10 +139,11 @@ done
   jobs, and 8,143 and 6,146 of them reached the totals. The plain worker lost none in either.
 - The job loop is as easy to read: `main.rs` has the same number of lines about metrics.
 - The totals are the same, also after a SIGTERM.
-- The test needs no Redis and is about as long.
+- When Redis hangs at shutdown, it also gives up on the last counts after one second.
+- The test of `handle` needs no Redis and is about as long.
 - It has fewer crates and needs no log setup.
 - There is no library to learn, to keep up to date or to wait for when something must change. All of
-  the code is in one file.
+  the code is in the worker itself.
 
 To see what is lost, start a fresh stack with one of the workers and stop Redis for 10 seconds while
 it has work:
