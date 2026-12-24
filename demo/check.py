@@ -15,8 +15,15 @@ def fail(message):
     sys.exit(f"demo failed: {message}")
 
 
+def run(command):
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode:
+        fail(f"`{' '.join(command)}` failed: {result.stderr.strip()}")
+    return result.stdout.strip()
+
+
 def compose(*args):
-    return subprocess.run(COMPOSE + list(args), check=True, capture_output=True, text=True).stdout.strip()
+    return run(COMPOSE + list(args))
 
 
 def scrape(url):
@@ -25,14 +32,10 @@ def scrape(url):
 
 
 def shared():
-    def attempt():
-        try:
-            return scrape(WEB)
-        except OSError as error:
-            print(f"Django's scrape failed, trying again: {error}")
-            raise
-
-    return wait("Django's scrape", 20, attempt)
+    try:
+        return scrape(WEB)
+    except OSError as error:
+        fail(f"Django's scrape failed: {error}")
 
 
 def value(text, name, **labels):
@@ -99,7 +102,8 @@ def check_counts():
     while totals(text := shared()) != wanted and time.monotonic() < deadline:
         time.sleep(0.2)
     expect(totals(text), wanted)
-    if text.splitlines().count("# TYPE shop_jobs_total counter") != 1:
+    types = [line for line in text.splitlines() if line.startswith("# TYPE shop_jobs_total ")]
+    if types != ["# TYPE shop_jobs_total counter"]:
         fail("Django's scrape does not have exactly one TYPE line for shop_jobs_total")
 
     own = wait("20 mails on the worker's port", 20, lambda: mails(t := scrape(WORKER)) == 20 and t)
@@ -111,10 +115,7 @@ def check_counts():
 
 
 def stopped(container):
-    state = subprocess.run(
-        ["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", container],
-        check=True, capture_output=True, text=True,
-    ).stdout.split()
+    state = run(["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", container]).split()
     return state[0] == "exited" and state
 
 
@@ -127,23 +128,32 @@ def check_shutdown():
             post(10)
             total += 10
             wait("the worker to send 10 mails", 20, lambda: mails(scrape(WORKER)) == before + 10)
-            text = shared()
-            if jobs(text, "done") + jobs(text, "failed") < total:
+            wanted = {"queued": total, "done": total - 5, "failed": 5, "shop_job_seconds_count": total}
+            read_at = time.monotonic()
+            found = totals(shared())
+            over = [f"{name} is {found[name]:g}, more than {wanted[name]}" for name in wanted if found[name] > wanted[name]]
+            if over:
+                fail(", ".join(over))
+            if found["done"] + found["failed"] == total:
+                print("the periodic send came first, trying again")
+                continue
+            compose("kill", "-s", "SIGTERM", "worker")
+            state = wait("the worker to exit", 5, lambda: stopped(container))
+            took = time.monotonic() - read_at
+            if state[1] != "0":
+                fail(f"the worker exited with code {state[1]}")
+            expect(totals(shared()), wanted)
+            compose("start", "worker")
+            wait("the worker to start again", 20, lambda: scrape(WORKER))
+            if took < 0.9:
                 break
-            print("the periodic send came first, trying again")
+            print(f"the exit took {took:.2f} s, so the periodic send may have done it, trying again")
         else:
             fail("could not test shutdown")
-        compose("kill", "-s", "SIGTERM", "worker")
-        state = wait("the worker to exit", 5, lambda: stopped(container))
-        if state[1] != "0":
-            fail(f"the worker exited with code {state[1]}")
-        expect(totals(shared()), {"queued": total, "done": total - 5, "failed": 5, "shop_job_seconds_count": total})
-        print(f"shutdown round {round_number} passed")
-        compose("start", "worker")
-        wait("the worker to start again", 20, lambda: scrape(WORKER))
+        print(f"shutdown round {round_number} passed ({took:.2f} s)")
 
 
-shared()
+wait("Django", 20, lambda: scrape(WEB))
 check_counts()
 check_shutdown()
 print("demo passed")

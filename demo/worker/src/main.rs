@@ -91,6 +91,7 @@ fn work(client: &Client, metrics: &WorkerMetrics, stop: &AtomicBool) {
 }
 
 fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
+    tracing_subscriber::fmt::init();
     let url = env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_owned());
     let client = Client::open(url.as_str())?;
     let metrics = WorkerMetrics::new(&url)?;

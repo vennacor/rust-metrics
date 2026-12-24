@@ -1,10 +1,14 @@
+x-healthcheck: &healthcheck
+  interval: 60s
+  start_period: 30s
+  start_interval: 1s
+
 services:
   redis:
     image: redis:7-alpine
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
-      interval: 1s
-      retries: 30
+      <<: *healthcheck
 
   web:
     build: web
@@ -17,8 +21,7 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/metrics')"]
-      interval: 1s
-      retries: 30
+      <<: *healthcheck
 
   worker:
     build:
@@ -35,5 +38,4 @@ services:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/9100"]
-      interval: 1s
-      retries: 30
+      <<: *healthcheck
