@@ -122,18 +122,29 @@ for new series once a metric has reached its limit.
 ### When Redis is down
 
 Recording never waits for Redis. It adds to totals in memory, and one background thread sends them
-every second. If that fails, the thread reports it, drops those values and pauses for 30 seconds.
-What is due to be sent during the pause is dropped too. Values still in memory when it ends are sent
-as usual. Nothing is sent twice, so an outage can make the totals too low, never too high. Reports
-are `tracing` errors, as described under [Mistakes and strict mode](#mistakes-and-strict-mode), and
-never a panic.
+every second. While Redis cannot be reached, or refuses the login, the totals stay in memory and are
+sent once it answers again.
+
+Some values can still be lost:
+
+- If the connection breaks while a group of up to 200 series is being sent, that group may have
+  arrived. It is dropped and not sent again, so an outage can make the totals too low, never too high.
+- Values that Redis refuses are dropped, for example when it is out of memory.
+- What is still in memory when the process ends is lost.
+
+`max_series` also limits what is kept in memory during an outage: new series over the limit are
+dropped. With `max_series(0)` nothing limits it.
+
+Reports say whether values were kept or dropped. They are `tracing` errors, as described under
+[Mistakes and strict mode](#mistakes-and-strict-mode), and never a panic.
 
 ### Shutdown
 
-`flush()` sends what was recorded so far and waits for that at most one second. Dropping the last
-`Metrics` and shared handle does the same, but a signal or `std::process::exit` drops nothing. So
-call `flush()` at the end of `main` and before any other exit, here on a signal with the
-`signal-hook` crate:
+`flush()` sends what was recorded so far and waits for that at most one second. If Redis is slow or
+silent, it can return before the values are sent, and a process that exits then loses them. Dropping
+the last `Metrics` and shared handle does the same as `flush()`, but a signal or
+`std::process::exit` drops nothing. So call `flush()` at the end of `main` and before any other
+exit, here on a signal with the `signal-hook` crate:
 
 ```rust,no_run
 use signal_hook::{consts::SIGTERM, iterator::Signals};

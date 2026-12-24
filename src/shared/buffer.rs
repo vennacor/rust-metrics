@@ -2,7 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use super::send::{Entry, Outcome, Sender, Totals};
 use super::{SharedMetric, Store, text};
@@ -26,7 +26,7 @@ pub(super) struct State {
     pub(super) metrics: Vec<Held>,
     requested: u64,
     finished: u64,
-    batches: u64,
+    rounds: u64,
     started: bool,
     closed: bool,
 }
@@ -50,11 +50,11 @@ enum Refused {
     NoThread,
 }
 
-struct Batch {
+struct Round {
     number: u64,
     requested: u64,
-    entries: Vec<Entry>,
-    metrics: Vec<usize>,
+    last: bool,
+    names: Vec<(usize, String)>,
 }
 
 impl Held {
@@ -142,38 +142,47 @@ impl Buffer {
 
     fn run(&self) {
         let mut sender = Sender::new(self.store.client.clone(), self.store.timeout);
-        let mut paused: Option<Instant> = None;
-        while let Some(batch) = self.take() {
-            let mut messages = BTreeSet::new();
-            let mut left = batch.entries.chunks(GROUP).zip(batch.metrics.chunks(GROUP));
-            if paused.is_none_or(|end| Instant::now() >= end) {
-                for (entries, metrics) in left.by_ref() {
-                    match sender.send(entries, self.unix()) {
-                        Ok(outcomes) => {
-                            let outcomes = Some(outcomes);
-                            messages.extend(self.settle(batch.number, entries, metrics, outcomes));
-                        }
-                        Err(message) => {
-                            paused = Some(Instant::now() + self.store.pause);
-                            messages.insert(format!("could not store shared metrics: {message}"));
-                            self.settle(batch.number, entries, metrics, None);
-                            break;
-                        }
-                    }
+        loop {
+            let round = self.next();
+            let kept = |reason: &str| {
+                if round.last {
+                    dropped(reason)
+                } else {
+                    format!("could not store shared metrics yet: {reason}")
                 }
-            } else if !batch.entries.is_empty() {
-                messages.insert("shared metrics are paused after a failure".to_owned());
-            }
-            for (entries, metrics) in left {
-                self.settle(batch.number, entries, metrics, None);
+            };
+            let mut messages = BTreeSet::new();
+            let mut groups = round.names.chunks(GROUP);
+            while let Some(names) = groups.next() {
+                let connection = match sender.ready() {
+                    Ok(connection) => connection,
+                    Err(reason) => {
+                        messages.insert(kept(&reason));
+                        break;
+                    }
+                };
+                let (metrics, entries) = self.take(names);
+                let sent = sender.send(connection, &entries, self.unix());
+                let failure = sent.as_ref().err().cloned();
+                messages.extend(self.settle(round.number, &entries, &metrics, sent.ok()));
+                if let Some(reason) = failure {
+                    messages.insert(dropped(&reason));
+                    if groups.len() > 0 {
+                        messages.insert(kept(&reason));
+                    }
+                    break;
+                }
             }
 
             for message in messages {
                 // A subscriber that panics must not end this thread.
                 let _ = catch_unwind(AssertUnwindSafe(|| self.reporter.report(message)));
             }
-            self.state().finished = batch.requested;
+            self.state().finished = round.requested;
             self.done.notify_all();
+            if round.last {
+                return;
+            }
         }
     }
 
@@ -183,35 +192,41 @@ impl Buffer {
         self.store.now.unwrap_or_else(system)
     }
 
-    fn take(&self) -> Option<Batch> {
+    fn next(&self) -> Round {
         let (mut state, _) = self
             .wake
             .wait_timeout_while(self.state(), SECOND, |state| {
                 state.requested == state.finished && !state.closed
             })
             .unwrap_or_else(PoisonError::into_inner);
-        state.batches += 1;
-        let mut batch = Batch {
-            number: state.batches,
+        state.rounds += 1;
+        let names = state.metrics.iter().enumerate().flat_map(|(index, held)| {
+            let waiting = held.series.iter().filter(|(_, held)| held.totals.is_some());
+            waiting.map(move |(member, _)| (index, member.clone()))
+        });
+        Round {
+            number: state.rounds,
             requested: state.requested,
-            entries: Vec::new(),
-            metrics: Vec::new(),
-        };
-        for (index, held) in state.metrics.iter_mut().enumerate() {
-            for (member, series) in &mut held.series {
-                if let Some(totals) = series.totals.take() {
-                    series.sending = true;
-                    batch.metrics.push(index);
-                    batch.entries.push(Entry {
-                        metric: held.metric.clone(),
-                        member: member.clone(),
-                        totals,
-                    });
-                }
-            }
+            last: state.closed,
+            names: names.collect(),
         }
-        let ended = state.closed && state.requested == state.finished && batch.entries.is_empty();
-        (!ended).then_some(batch)
+    }
+
+    fn take(&self, names: &[(usize, String)]) -> (Vec<usize>, Vec<Entry>) {
+        let mut state = self.state();
+        let take = |(index, member): &(usize, String)| {
+            let held = &mut state.metrics[*index];
+            let series = held.series.get_mut(member)?;
+            let totals = series.totals.take()?;
+            series.sending = true;
+            let entry = Entry {
+                metric: held.metric.clone(),
+                member: member.clone(),
+                totals,
+            };
+            Some((*index, entry))
+        };
+        names.iter().filter_map(take).unzip()
     }
 
     fn settle(
@@ -232,6 +247,7 @@ impl Buffer {
                 Outcome::Differs => Some(format!(
                     "metric [{name}] differs from the stored definition"
                 )),
+                Outcome::Layout(reason) => Some(dropped(&reason)),
                 Outcome::Failed(reason) => {
                     Some(format!("metric [{name}] could not be stored: {reason}"))
                 }
@@ -265,6 +281,10 @@ impl Buffer {
                 .wait_timeout_while(state, SECOND, |state| state.finished < wanted),
         );
     }
+}
+
+fn dropped(reason: &str) -> String {
+    format!("dropped shared metrics: {reason}")
 }
 
 fn full(metric: &SharedMetric) -> String {

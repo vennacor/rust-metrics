@@ -26,7 +26,6 @@ pub struct Shared {
     limits: HashMap<String, usize>,
     now: Option<u64>,
     timeout: Duration,
-    pause: Duration,
 }
 
 impl Shared {
@@ -40,8 +39,7 @@ impl Shared {
             limit: 1000,
             limits: HashMap::new(),
             now: None,
-            timeout: Duration::from_millis(100),
-            pause: Duration::from_secs(30),
+            timeout: Duration::from_secs(1),
         }
     }
 
@@ -90,7 +88,6 @@ impl Shared {
             limits: self.limits,
             now: self.now,
             timeout: self.timeout,
-            pause: self.pause,
         })
     }
 }
@@ -104,7 +101,6 @@ pub(crate) struct Store {
     limits: HashMap<String, usize>,
     now: Option<u64>,
     timeout: Duration,
-    pause: Duration,
 }
 
 fn client(url: &str) -> Result<Client, String> {

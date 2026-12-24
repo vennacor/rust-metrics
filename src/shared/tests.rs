@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use redis::{Connection, ConnectionAddr, FromRedisValue};
 use serde_json::{Value, json};
 
-use super::buffer::Buffer;
+use super::buffer::{Buffer, Series};
 use super::send::{Entry, Outcome, Sender, Totals};
 use super::*;
 use crate::Metrics;
@@ -69,7 +69,7 @@ impl Redis {
     }
 
     fn send(&mut self, entries: &[Entry]) -> Result<Vec<Outcome>, String> {
-        self.sender.send(entries, NOW)
+        send(&mut self.sender, entries)
     }
 
     fn metrics(&self, url: &str, change: impl FnOnce(Shared) -> Shared) -> Metrics {
@@ -110,6 +110,11 @@ impl Redis {
             })
             .collect()
     }
+}
+
+fn send(sender: &mut Sender, entries: &[Entry]) -> Result<Vec<Outcome>, String> {
+    let connection = sender.ready()?;
+    sender.send(connection, entries, NOW)
 }
 
 fn entry(metric: impl Into<Arc<SharedMetric>>, labels: &[&str], totals: Totals) -> Entry {
@@ -526,15 +531,21 @@ fn refuses_a_store_with_another_layout() {
     let before = redis.dump();
     let expected = "the store has layout version [2], which this version of vennacor-metrics does \
         not support";
-    assert_eq!(redis.send(&entries).unwrap_err(), expected);
+    let refused = || Outcome::Layout(expected.to_owned());
+    assert_eq!(
+        redis.send(&entries).unwrap(),
+        [refused(), refused(), refused()]
+    );
     assert_eq!(redis.dump(), before);
 
     redis.run::<()>(&["DEL", &layout]);
     redis.run::<()>(&["HSET", &layout, "a", "b"]);
     let before = redis.dump();
+    let expected = "could not read the layout version: Redis answered: WRONGTYPE";
+    let refused = || Outcome::Layout(expected.to_owned());
     assert_eq!(
-        redis.send(&entries).unwrap_err(),
-        "could not read the layout version: Redis answered: WRONGTYPE"
+        redis.send(&entries).unwrap(),
+        [refused(), refused(), refused()]
     );
     assert_eq!(redis.dump(), before);
 
@@ -555,7 +566,7 @@ fn send_restricted(redis: &mut Redis, rules: &[&str]) -> Result<Vec<Outcome>, St
     let add = format!(">{password}");
     let user = ["ACL", "SETUSER", &name, "on", &add, "~*", "+@all"];
     redis.run::<()>(&[&user, rules].concat());
-    let result = Sender::new(client, TIMEOUT).send(&entries, NOW);
+    let result = send(&mut Sender::new(client, TIMEOUT), &entries);
     redis.run::<()>(&["ACL", "DELUSER", &name]);
 
     let text = format!("{result:?}");
@@ -586,11 +597,13 @@ fn reports_a_refused_key_without_the_user_name() {
 }
 
 #[test]
-fn drops_the_batch_when_the_layout_or_script_is_refused() {
+fn reports_a_refused_layout_or_script_without_the_user_name() {
     let mut redis = Redis::new();
     assert_eq!(
         send_restricted(&mut redis, &["-get"]),
-        Err(format!("could not read the layout version: {REFUSED}"))
+        Ok(vec![Outcome::Layout(format!(
+            "could not read the layout version: {REFUSED}"
+        ))])
     );
     assert_eq!(redis.dump(), BTreeMap::new());
     assert_eq!(
@@ -648,6 +661,23 @@ fn serve(
     commands
 }
 
+fn stub_each(answers: Vec<usize>) -> (String, JoinHandle<Vec<Vec<Command>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("redis://user:secret@{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let connection = |count| {
+            let (stream, _) = listener.accept().unwrap();
+            serve(&stream, usize::MAX, |index, command| {
+                (index < count)
+                    .then(|| is_answered(index, command))
+                    .flatten()
+            })
+        };
+        answers.into_iter().map(connection).collect()
+    });
+    (url, server)
+}
+
 fn some_entries(count: usize) -> Vec<Entry> {
     let definition = Definition::new(Kind::Counter, "", "a", "", &[], &[], vec![]).unwrap();
     let metric = Arc::new(SharedMetric::new(&definition, "", 0));
@@ -668,7 +698,7 @@ fn sends_each_entry_once_when_the_script_is_missing() {
         })
     });
     let mut sender = Sender::new(client(&url).unwrap(), TIMEOUT);
-    let outcomes = sender.send(&some_entries(4), NOW).unwrap();
+    let outcomes = send(&mut sender, &some_entries(4)).unwrap();
     assert_eq!(
         outcomes,
         [
@@ -695,7 +725,7 @@ fn gives_up_when_the_script_cannot_be_loaded() {
         })
     });
     let mut sender = Sender::new(client(&url).unwrap(), TIMEOUT);
-    let message = sender.send(&some_entries(1), NOW).unwrap_err();
+    let message = send(&mut sender, &some_entries(1)).unwrap_err();
     assert_eq!(message, "Redis answered: OOM");
     server.join().unwrap();
 }
@@ -714,7 +744,7 @@ fn gives_up_when_the_server_stops_answering() {
         let timeout = Duration::from_millis(500);
         let mut sender = Sender::new(client(&url).unwrap(), timeout);
         let start = Instant::now();
-        let message = sender.send(&some_entries(200), NOW).unwrap_err();
+        let message = send(&mut sender, &some_entries(200)).unwrap_err();
         assert!(start.elapsed() < 2 * timeout, "{:?}", start.elapsed());
         assert_eq!(message, "lost the connection to Redis: timed out");
         server.join().unwrap();
@@ -739,11 +769,11 @@ fn connects_again_when_an_idle_connection_was_lost() {
         });
         let mut sender = Sender::new(client(&url).unwrap(), Duration::from_millis(500));
         assert_eq!(
-            sender.send(&some_entries(1), NOW),
+            send(&mut sender, &some_entries(1)),
             Ok(vec![Outcome::Stored])
         );
         wait.recv().unwrap();
-        let outcomes = sender.send(&some_entries(2), NOW).unwrap();
+        let outcomes = send(&mut sender, &some_entries(2)).unwrap();
         assert_eq!(outcomes, [Outcome::Stored, Outcome::Stored]);
         drop(sender);
         let sent = server.join().unwrap();
@@ -751,6 +781,21 @@ fn connects_again_when_an_idle_connection_was_lost() {
         let expected = "AUTH SCRIPT EVALSHA AUTH SCRIPT EVALSHA EVALSHA";
         assert_eq!(names.join(" "), expected);
     }
+}
+
+#[test]
+fn gives_up_after_an_unexpected_answer() {
+    let (url, server) = stub(|index, _| {
+        if index == 2 {
+            Some(":7\r\n")
+        } else {
+            stored(index)
+        }
+    });
+    let mut sender = Sender::new(client(&url).unwrap(), TIMEOUT);
+    let message = send(&mut sender, &some_entries(2)).unwrap_err();
+    assert_eq!(message, "Redis sent an unexpected answer");
+    assert_eq!(server.join().unwrap().len(), 4);
 }
 
 #[test]
@@ -784,9 +829,7 @@ fn never_repeats_the_address() {
             "authentication failed (ERR)",
         ),
     ] {
-        let message = Sender::new(client, timeout)
-            .send(&some_entries(1), NOW)
-            .unwrap_err();
+        let message = send(&mut Sender::new(client, timeout), &some_entries(1)).unwrap_err();
         assert_eq!(message, format!("could not connect to Redis: {expected}"));
     }
     server.join().unwrap();
@@ -809,7 +852,6 @@ fn takes_at_most(limit: Duration, run: impl FnOnce()) {
 }
 
 const LONGEST_WAIT: Duration = Duration::from_millis(1500);
-const PAUSED: &str = "shared metrics are paused after a failure";
 
 fn reports(metrics: &Metrics) -> Vec<String> {
     let seen = &metrics.guard().0.reporter.seen;
@@ -849,6 +891,7 @@ fn accepted(metrics: &Metrics) -> Vec<String> {
 struct Proxy {
     url: String,
     down: Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
     accepted: Arc<Mutex<Option<TcpStream>>>,
@@ -881,12 +924,14 @@ fn proxy(swallow_first: bool) -> Proxy {
     let proxy = Proxy {
         url: format!("redis://{address}/{}", info.redis_settings().db()),
         down: Arc::default(),
+        blocked: Arc::default(),
         connections: Arc::default(),
         calls: Arc::default(),
         accepted: Arc::default(),
     };
     let (down, connections) = (proxy.down.clone(), proxy.connections.clone());
     let (calls, accepted) = (proxy.calls.clone(), proxy.accepted.clone());
+    let blocked = proxy.blocked.clone();
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
@@ -896,6 +941,12 @@ fn proxy(swallow_first: bool) -> Proxy {
             let mut commands = BufReader::new(stream.try_clone().unwrap());
             let mut replies = BufReader::new(redis.try_clone().unwrap());
             while let Some(command) = read_command(&mut commands) {
+                if blocked.load(Ordering::SeqCst) {
+                    while blocked.load(Ordering::SeqCst) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    break;
+                }
                 if down.load(Ordering::SeqCst) {
                     break;
                 }
@@ -981,8 +1032,15 @@ fn stores_exactly_what_many_threads_record() {
     assert!(metrics.render().unwrap().is_empty());
 }
 
+fn histogram_fields(redis: &mut Redis) -> BTreeMap<String, String> {
+    let hash = redis.key(":histogram:app_seconds");
+    let mut fields: BTreeMap<String, String> = redis.run(&["HGETALL", &hash]);
+    fields.remove("__meta").unwrap();
+    fields
+}
+
 #[test]
-fn sends_a_batch_once_when_its_answer_is_lost() {
+fn sends_values_once_when_their_answer_is_lost() {
     let mut redis = Redis::new();
     let proxy = proxy(true);
     let metrics = redis.metrics(&proxy.url, |mut shared| {
@@ -990,43 +1048,113 @@ fn sends_a_batch_once_when_its_answer_is_lost() {
         shared
     });
     let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
-    jobs.inc([]);
+    let seconds = metrics.shared_histogram("seconds", "Seconds", [], &[1.0, 2.0]);
+    let record = |count: f64, value| {
+        jobs.inc_by([], count);
+        seconds.observe([], value);
+    };
+    record(1.0, 0.5);
+    within(TIMEOUT, || is_sending(&metrics, "[]"));
+    record(10.0, 2.0);
     metrics.flush();
-    let lost = "could not store shared metrics: lost the connection to Redis: timed out";
-    assert_eq!(redis.total("[]").unwrap(), "1");
-    assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
+    metrics.flush();
+    assert_eq!(redis.total("[]").unwrap(), "11");
+    let lost = "dropped shared metrics: lost the connection to Redis: timed out";
     assert_eq!(reports(&metrics), [lost]);
-
-    jobs.inc_by([], 10.0);
-    metrics.flush();
-    assert_eq!(redis.total("[]").unwrap(), "1");
-    assert_eq!(proxy.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(reports(&metrics), [lost, PAUSED]);
+    drop((jobs, seconds, metrics));
+    let fields = histogram_fields(&mut redis);
+    assert_eq!(fields[FIRST], "1");
+    assert_eq!(fields[SECOND], "1");
+    assert_eq!(fields[SUM], "2.5");
+    assert_eq!(proxy.calls.load(Ordering::SeqCst), 4);
 }
 
 #[test]
-fn connects_again_after_the_pause() {
+fn keeps_what_is_recorded_while_the_connection_is_checked() {
     let mut redis = Redis::new();
     let proxy = proxy(false);
-    let metrics = redis.metrics(&proxy.url, |mut shared| {
-        shared.pause = Duration::from_millis(200);
-        shared
-    });
+    let metrics = redis.metrics(&proxy.url, |shared| shared);
+    let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
+    let seconds = metrics.shared_histogram("seconds", "Seconds", [], &[1.0, 2.0]);
+    proxy.blocked.store(true, Ordering::SeqCst);
+    jobs.inc([]);
+    seconds.observe([], 0.5);
+    within(TIMEOUT, || proxy.connections.load(Ordering::SeqCst) == 1);
+    jobs.inc_by([], 10.0);
+    seconds.observe([], 2.0);
+    seconds.observe([], 3.0);
+    assert!(!is_sending(&metrics, "[]"));
+    proxy.down.store(true, Ordering::SeqCst);
+    proxy.blocked.store(false, Ordering::SeqCst);
+    metrics.flush();
+    let kept = "could not store shared metrics yet: lost the connection to Redis: the connection \
+        broke";
+    assert_eq!(reports(&metrics), [kept]);
+    assert_eq!(redis.total("[]"), None);
+
+    jobs.inc_by([], 100.0);
+    seconds.observe([], 0.5);
+    proxy.down.store(false, Ordering::SeqCst);
+    metrics.flush();
+    assert_eq!(redis.total("[]").unwrap(), "111");
+    let expected = [
+        (FIRST, "2"),
+        (SECOND, "1"),
+        (r#"{"b":"+Inf","labelValues":[]}"#, "1"),
+        (SUM, "6"),
+    ];
+    let expected = expected.map(|(name, value)| (name.to_owned(), value.to_owned()));
+    assert_eq!(histogram_fields(&mut redis), BTreeMap::from(expected));
+    assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn stores_what_was_kept_once_redis_answers_again() {
+    let mut redis = Redis::new();
+    let proxy = proxy(false);
+    let metrics = redis.metrics(&proxy.url, |shared| shared);
     let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
     jobs.inc([]);
     metrics.flush();
     proxy.down.store(true, Ordering::SeqCst);
-    jobs.inc_by([], 10.0);
-    metrics.flush();
-    proxy.down.store(false, Ordering::SeqCst);
+    for _ in 0..3 {
+        jobs.inc_by([], 10.0);
+        metrics.flush();
+    }
     assert_eq!(redis.total("[]").unwrap(), "1");
-    assert_eq!(proxy.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(reports(&metrics).len(), 1);
 
-    thread::sleep(Duration::from_millis(300));
-    jobs.inc_by([], 100.0);
+    proxy.down.store(false, Ordering::SeqCst);
+    within(Duration::from_secs(3), || {
+        redis.total("[]").unwrap() == "31"
+    });
+    assert_eq!(proxy.calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn keeps_values_while_the_script_is_refused() {
+    let mut redis = Redis::new();
+    let random = |n: u8| format!("{:016x}", RandomState::new().hash_one(n));
+    let (name, password) = (random(0), random(1));
+    let info = client(&redis_url()).unwrap().get_connection_info().clone();
+    let db = info.redis_settings().db();
+    let url = format!("redis://{name}:{password}@{}/{db}", info.addr());
+    let add = format!(">{password}");
+    let user = [
+        "ACL", "SETUSER", &name, "on", &add, "~*", "+@all", "-script",
+    ];
+    redis.run::<()>(&user);
+    let metrics = redis.metrics(&url, |shared| shared);
+    let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
+    jobs.inc([]);
     metrics.flush();
-    assert_eq!(redis.total("[]").unwrap(), "101");
-    assert_eq!(proxy.connections.load(Ordering::SeqCst), 3);
+    let kept = format!("could not store shared metrics yet: {REFUSED}");
+    assert_eq!(reports(&metrics), [kept]);
+    redis.run::<()>(&["ACL", "SETUSER", &name, "+script"]);
+    jobs.inc([]);
+    metrics.flush();
+    redis.run::<()>(&["ACL", "DELUSER", &name]);
+    assert_eq!(redis.total("[]").unwrap(), "2");
 }
 
 #[test]
@@ -1076,11 +1204,13 @@ fn recording_is_quick_while_nothing_listens() {
         }
     });
     takes_at_most(LONGEST_WAIT, || metrics.flush());
-    let refused = "could not store shared metrics: could not connect to Redis: connection refused";
+    let refused =
+        "could not store shared metrics yet: could not connect to Redis: connection refused";
     assert!(reports(&metrics).contains(&refused.to_owned()));
     jobs.inc(["a"]);
     takes_at_most(LONGEST_WAIT, || metrics.flush());
-    assert_eq!(reports(&metrics), [refused, PAUSED]);
+    assert_eq!(reports(&metrics), [refused]);
+    assert_eq!(waiting(&metrics.guard().0, r#"["a"]"#), Some(10_001.0));
 }
 
 #[test]
@@ -1103,7 +1233,7 @@ fn flush_and_drop_do_not_wait_long_for_a_silent_server() {
 
 #[test]
 fn accepted_series_keep_counting_while_redis_is_down() {
-    let redis = Redis::new();
+    let mut redis = Redis::new();
     let proxy = proxy(false);
     let metrics = redis.metrics(&proxy.url, |shared| shared.max_series(2));
     let jobs = metrics.shared_counter("jobs_total", "Jobs", ["queue"]);
@@ -1123,21 +1253,21 @@ fn accepted_series_keep_counting_while_redis_is_down() {
     }
     let full = "metric [app_jobs_total] has reached its limit of 2 series";
     assert!(reports(&metrics).contains(&full.to_owned()));
+    for _ in 0..1000 {
+        jobs.inc(["a"]);
+        jobs.inc_by(["b"], 2.0);
+    }
     metrics.flush();
     assert_eq!(accepted(&metrics), both);
-    assert_eq!(held(&metrics), 2);
+    assert_eq!(held(&metrics), 4);
 
-    within(Duration::from_secs(5), || {
-        for n in 0..1000 {
-            jobs.inc([&n.to_string()]);
-            jobs.inc(["a"]);
-            jobs.inc(["b"]);
-            assert!(held(&metrics) <= 4);
-        }
-        both.iter()
-            .all(|member| waiting(&metrics.guard().0, member) >= Some(1000.0))
-    });
+    proxy.down.store(false, Ordering::SeqCst);
+    metrics.flush();
+    assert_eq!(redis.total(both[0]).unwrap(), "1002");
+    assert_eq!(redis.total(both[1]).unwrap(), "2001");
+    assert_eq!(redis.total(r#"["0"]"#), None);
     assert_eq!(accepted(&metrics), both);
+    assert_eq!(held(&metrics), 2);
 }
 
 #[test]
@@ -1248,64 +1378,77 @@ fn flush_and_drop_wait_for_a_slow_batch() {
 }
 
 #[test]
-fn drops_the_rest_of_a_batch_after_a_failure() {
-    let redis = Redis::new();
-    let (url, server) =
-        stub(|index, command| (index < 203).then(|| is_answered(index, command)).flatten());
-    let metrics = redis.metrics(&url, |mut shared| {
-        shared.timeout = Duration::from_millis(300);
-        shared
-    });
-    let jobs = metrics.shared_counter("jobs_total", "Jobs", ["queue"]);
-    for n in 0..450 {
-        jobs.inc([&n.to_string()]);
-    }
-    metrics.flush();
-    assert_eq!(accepted(&metrics).len(), 200);
-    assert_eq!(held(&metrics), 200);
-    let state = metrics.guard().0.state();
-    let mut series = state.metrics[0].series.values();
-    assert!(series.all(|series| series.totals.is_none() && !series.sending));
-    drop(state);
+fn keeps_the_groups_after_a_failure() {
+    let dropped = "dropped shared metrics: lost the connection to Redis: timed out";
+    let kept = "could not store shared metrics yet: lost the connection to Redis: timed out";
+    let silent = "could not store shared metrics yet: could not connect to Redis: timed out";
+    for (answers, sent_first, expected) in [
+        (vec![203, usize::MAX], 400, vec![kept, dropped]),
+        (vec![202, 0, usize::MAX], 200, vec![silent]),
+    ] {
+        let redis = Redis::new();
+        let (url, server) = stub_each(answers);
+        let metrics = redis.metrics(&url, |mut shared| {
+            shared.timeout = Duration::from_millis(300);
+            shared
+        });
+        let jobs = metrics.shared_counter("jobs_total", "Jobs", ["queue"]);
+        {
+            let mut state = metrics.guard().0.state();
+            for n in 0..450 {
+                let series = Series {
+                    totals: Some(Totals::Counter(1.0)),
+                    ..Series::default()
+                };
+                let member = format!(r#"["{n}"]"#);
+                state.metrics[0].series.insert(member, series);
+            }
+        }
+        jobs.inc(["0"]);
+        metrics.flush();
+        assert_eq!(accepted(&metrics).len(), 200);
+        assert_eq!(held(&metrics), 650 - sent_first);
+        assert_eq!(reports(&metrics), expected);
 
-    let first = accepted(&metrics);
-    let mut calls: Vec<_> = server.join().unwrap().iter().filter_map(sent).collect();
-    assert_eq!(calls.len(), 400);
-    calls[..200].sort();
-    let sent_first: Vec<_> = calls[..200].iter().map(|(member, _)| member).collect();
-    assert_eq!(first.iter().collect::<Vec<_>>(), sent_first);
-    calls.sort();
-    calls.dedup();
-    assert_eq!(calls.len(), 400);
+        metrics.flush();
+        let stored = 650 - sent_first;
+        assert_eq!(accepted(&metrics).len(), stored);
+        assert_eq!(held(&metrics), stored);
+        assert_eq!(reports(&metrics), expected);
+        drop((jobs, metrics));
+        let connections = server.join().unwrap().into_iter();
+        let calls: Vec<Vec<_>> = connections
+            .map(|commands| commands.iter().filter_map(sent).collect())
+            .collect();
+        assert_eq!(calls[0].len(), sent_first);
+        assert_eq!(calls.last().unwrap().len(), 450 - sent_first);
+        let mut calls = calls.concat();
+        calls.sort();
+        calls.dedup_by_key(|(member, _)| member.clone());
+        assert_eq!(calls.len(), 450);
+    }
 }
 
 #[test]
-fn drops_values_until_the_pause_ends() {
+fn drops_values_while_the_layout_is_refused() {
     let mut redis = Redis::new();
-    let metrics = redis.metrics(&redis_url(), |mut shared| {
-        shared.pause = Duration::from_secs(2);
-        shared
-    });
+    let metrics = redis.metrics(&redis_url(), |shared| shared);
     let layout = redis.key("layout");
     redis.run::<()>(&["SET", &layout, "2"]);
     let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
+    let runs = metrics.shared_counter("runs_total", "Runs", []);
     jobs.inc_by([], 1000.0);
+    runs.inc([]);
     metrics.flush();
-    let failed = Instant::now();
-    let version = "could not store shared metrics: the store has layout version [2], which this \
-        version of vennacor-metrics does not support";
+    let version = "dropped shared metrics: the store has layout version [2], which this version \
+        of vennacor-metrics does not support";
     assert_eq!(reports(&metrics), [version]);
 
     redis.run::<()>(&["SET", &layout, "1"]);
-    jobs.inc_by([], 1000.0);
-    metrics.flush();
-    assert_eq!(redis.total("[]"), None);
-    assert_eq!(reports(&metrics), [version, PAUSED]);
-
-    thread::sleep(Duration::from_millis(2100).saturating_sub(failed.elapsed()));
     jobs.inc([]);
     metrics.flush();
     assert_eq!(redis.total("[]").unwrap(), "1");
+    assert_eq!(reports(&metrics), [version]);
 }
 
 #[test]
@@ -1354,6 +1497,31 @@ fn the_last_handle_ends_the_thread() {
     drop(jobs);
     assert_eq!(redis.total("[]").unwrap(), "3");
     within(TIMEOUT, || buffer.upgrade().is_none());
+}
+
+#[test]
+fn the_thread_ends_when_the_last_handle_is_dropped_during_a_check() {
+    for returns in [true, false] {
+        let mut redis = Redis::new();
+        let proxy = proxy(false);
+        let metrics = redis.metrics(&proxy.url, |shared| shared);
+        let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
+        let buffer = Arc::downgrade(&metrics.guard().0);
+        let reporter = metrics.guard().0.reporter.clone();
+        proxy.blocked.store(true, Ordering::SeqCst);
+        jobs.inc([]);
+        within(TIMEOUT, || proxy.connections.load(Ordering::SeqCst) == 1);
+        jobs.inc([]);
+        takes_at_most(LONGEST_WAIT, || drop((jobs, metrics)));
+        assert!(buffer.upgrade().is_some());
+
+        proxy.down.store(!returns, Ordering::SeqCst);
+        proxy.blocked.store(false, Ordering::SeqCst);
+        within(TIMEOUT, || buffer.upgrade().is_none());
+        assert_eq!(redis.total("[]"), returns.then(|| "2".to_owned()));
+        let lost = "dropped shared metrics: lost the connection to Redis: the connection broke";
+        assert_eq!(reporter.seen.lock().unwrap().contains_key(lost), !returns);
+    }
 }
 
 #[test]
@@ -1535,7 +1703,6 @@ fn writes_what_the_layout_cases_say() {
             }
             shared.now = case["now"].as_u64();
             shared.timeout = TIMEOUT;
-            shared.pause = Duration::ZERO;
             let builder = Metrics::builder("local").strict(false);
             builder.shared(shared).build().unwrap()
         };
