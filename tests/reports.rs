@@ -1,0 +1,122 @@
+use std::cell::{Cell, RefCell};
+use std::fmt::{Debug, Write};
+use std::sync::Once;
+
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata, Subscriber};
+use vennacor_metrics::Metrics;
+
+thread_local! {
+    static EVENTS: RefCell<Vec<(String, Level, String)>> = const { RefCell::new(Vec::new()) };
+    static RECORDING: RefCell<Option<Metrics>> = const { RefCell::new(None) };
+    static MISTAKES: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Message(String);
+
+impl Visit for Message {
+    fn record_debug(&mut self, field: &Field, value: &dyn Debug) {
+        if field.name() == "message" {
+            write!(self.0, "{value:?}").unwrap();
+        }
+    }
+}
+
+struct Collect;
+
+impl Subscriber for Collect {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, _: &Record<'_>) {}
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut message = Message(String::new());
+        event.record(&mut message);
+        let metadata = event.metadata();
+        EVENTS.with_borrow_mut(|events| {
+            events.push((metadata.target().to_owned(), *metadata.level(), message.0));
+        });
+
+        let recording = RECORDING.with_borrow(Clone::clone);
+        if let Some(metrics) = recording {
+            metrics.counter("events_total", "Events", []).inc([]);
+            let number = MISTAKES.get() + 1;
+            MISTAKES.set(number);
+            metrics.counter(&format!("bad-{number}"), "Bad", []).inc([]);
+        }
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+// A scoped subscriber would not do: `tracing` itself drops events nested in one.
+fn lenient() -> Metrics {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| tracing::subscriber::set_global_default(Collect).unwrap());
+    Metrics::builder("app").strict(false).build().unwrap()
+}
+
+fn events() -> Vec<(String, Level, String)> {
+    EVENTS.take()
+}
+
+#[test]
+fn a_mistake_is_one_error_event() {
+    let metrics = lenient();
+    let jobs = metrics.counter("jobs_total", "Jobs", ["queue"]);
+    jobs.inc_by(["secret"], -7.25);
+
+    let events = events();
+    assert_eq!(events.len(), 1);
+    let (target, level, message) = &events[0];
+    assert_eq!(target, "vennacor_metrics");
+    assert_eq!(*level, Level::ERROR);
+    assert!(message.contains("jobs_total"), "{message}");
+    assert!(!message.contains("secret"), "{message}");
+    assert!(!message.contains("7.25"), "{message}");
+}
+
+#[test]
+fn the_same_mistake_is_reported_once() {
+    let metrics = lenient();
+    let jobs = metrics.counter("jobs_total", "Jobs", []);
+    for _ in 0..100 {
+        jobs.inc_by([], -1.0);
+    }
+    assert_eq!(events().len(), 1);
+}
+
+#[test]
+fn different_mistakes_are_reported_separately() {
+    let metrics = lenient();
+    let jobs = metrics.counter("jobs_total", "Jobs", []);
+    jobs.inc_by([], -1.0);
+    jobs.inc_by([], f64::NAN);
+    assert_eq!(events().len(), 2);
+}
+
+#[test]
+fn a_subscriber_can_record_and_make_mistakes() {
+    let metrics = lenient();
+    let jobs = metrics.counter("jobs_total", "Jobs", []);
+    RECORDING.set(Some(metrics.clone()));
+    jobs.inc_by([], -1.0);
+    jobs.inc_by([], f64::NAN);
+    RECORDING.set(None);
+
+    assert_eq!(events().len(), 2);
+    assert_eq!(MISTAKES.get(), 2);
+    let text = metrics.render().unwrap();
+    assert!(text.contains("app_events_total 2\n"), "{text}");
+}

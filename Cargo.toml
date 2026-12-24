@@ -1,0 +1,13 @@
+[package]
+name = "vennacor-metrics"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Prometheus metrics that never break the app that records them"
+repository = "https://github.com/vennacor/rust-metrics"
+license = "MIT"
+publish = false
+
+[dependencies]
+prometheus = { version = "0.14", default-features = false, features = ["process"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
