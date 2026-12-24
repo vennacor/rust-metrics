@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, mpsc};
 use std::thread::{self, JoinHandle};
@@ -851,6 +851,7 @@ struct Proxy {
     down: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
     calls: Arc<AtomicUsize>,
+    accepted: Arc<Mutex<Option<TcpStream>>>,
 }
 
 fn read_reply(reader: &mut impl BufRead) -> Option<Vec<u8>> {
@@ -882,12 +883,14 @@ fn proxy(swallow_first: bool) -> Proxy {
         down: Arc::default(),
         connections: Arc::default(),
         calls: Arc::default(),
+        accepted: Arc::default(),
     };
     let (down, connections) = (proxy.down.clone(), proxy.connections.clone());
-    let calls = proxy.calls.clone();
+    let (calls, accepted) = (proxy.calls.clone(), proxy.accepted.clone());
     thread::spawn(move || {
         for stream in listener.incoming() {
             let mut stream = stream.unwrap();
+            *accepted.lock().unwrap() = Some(stream.try_clone().unwrap());
             connections.fetch_add(1, Ordering::SeqCst);
             let mut redis = TcpStream::connect((host.as_str(), port)).unwrap();
             let mut commands = BufReader::new(stream.try_clone().unwrap());
@@ -912,6 +915,7 @@ fn proxy(swallow_first: bool) -> Proxy {
                     break;
                 }
             }
+            accepted.lock().unwrap().take();
         }
     });
     proxy
@@ -1026,24 +1030,19 @@ fn connects_again_after_the_pause() {
 }
 
 #[test]
-fn loses_nothing_when_redis_closes_an_idle_connection() {
+fn loses_nothing_when_an_idle_connection_closes() {
     let mut redis = Redis::new();
-    let metrics = redis.metrics(&redis_url(), |shared| shared);
+    let proxy = proxy(false);
+    let metrics = redis.metrics(&proxy.url, |shared| shared);
     let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
     jobs.inc([]);
     metrics.flush();
-    let clients: String = redis.run(&["CLIENT", "LIST"]);
-    let senders = clients.lines().filter(|line| line.contains(" cmd=evalsha"));
-    let ids: Vec<_> = senders
-        .map(|line| line.split(' ').next().unwrap().replace("id=", ""))
-        .collect();
-    assert!(!ids.is_empty());
-    for id in ids {
-        redis.run::<u64>(&["CLIENT", "KILL", "ID", &id]);
-    }
+    let idle = proxy.accepted.lock().unwrap().take().unwrap();
+    idle.shutdown(Shutdown::Both).unwrap();
     jobs.inc_by([], 10.0);
     metrics.flush();
     assert_eq!(redis.total("[]").unwrap(), "11");
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 2);
     assert_eq!(reports(&metrics), [""; 0]);
 }
 
@@ -1466,6 +1465,29 @@ fn play<const N: usize>(
     }
 }
 
+fn on_database_15(url: &str) -> String {
+    let start = url.find("://").unwrap() + 3;
+    let end = url[start..].find(['/', '?', '#']);
+    format!("{}/15", &url[..end.map_or(url.len(), |end| start + end)])
+}
+
+#[test]
+fn the_layout_cases_never_use_another_database() {
+    for rest in [
+        "",
+        "/",
+        "/3",
+        "?protocol=resp3",
+        "#local",
+        "/3?protocol=resp3",
+    ] {
+        let url = on_database_15(&format!("redis://user:secret@localhost:6379{rest}"));
+        assert_eq!(url, "redis://user:secret@localhost:6379/15");
+        let client = client(&url).unwrap();
+        assert_eq!(client.get_connection_info().redis_settings().db(), 15);
+    }
+}
+
 #[test]
 fn writes_what_the_layout_cases_say() {
     let refusals: HashMap<(&str, usize), &str> = HashMap::from([
@@ -1484,11 +1506,9 @@ fn writes_what_the_layout_cases_say() {
     let cases = include_str!("../../tests/fixtures/layout/writes.json");
     let cases: Vec<Value> = serde_json::from_str(cases).unwrap();
     let _alone = Redis::new();
-    let url = redis_url();
-    let start = url.find("://").unwrap() + 3;
-    let end = url[start..].find('/').map_or(url.len(), |end| start + end);
-    let url = format!("{}/15", &url[..end]);
+    let url = on_database_15(&redis_url());
     let client = client(&url).unwrap();
+    assert_eq!(client.get_connection_info().redis_settings().db(), 15);
     let mut connection = client.get_connection_with_timeout(TIMEOUT).unwrap();
     let mut played = 0;
     let mut refused = 0;
