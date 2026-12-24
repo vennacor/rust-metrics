@@ -75,9 +75,13 @@ docker compose -f demo/docker-compose.yml up -d --build --wait
 | Crates it builds | 78 | 70 |
 | Wrong number of labels, shared metric | Does not compile | Does not compile |
 | Wrong number of labels, local metric | Does not compile | Panics when it records, and the worker exits. The test finds it |
-| Redis is down | Jobs are not held up. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | Jobs are not held up. While it cannot connect, counts stay in memory. They are lost if the worker stops first. A batch that is being sent when the connection breaks is also lost |
+| Redis is down | A job never waits to be counted. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | A job never waits to be counted. While it cannot connect, counts stay in memory. They are lost if the worker stops first. A batch that is being sent when the connection breaks is also lost |
+| Redis stalls for a moment | An answer that takes longer than 0.1 seconds is a failure, so the counts of the next 30 seconds are dropped too | It waits up to one second for each answer. It checks the connection before each batch, and if that fails, the counts stay in memory |
 | Redis answers but refuses the write, for example when it is out of memory | The refused counts are dropped. Each series is stored completely or not at all | That batch is dropped. If only some of its commands fail, it is stored in part |
 | How it is tested | `handle` with the library's fake, no Redis. The library tests its own writes to Redis | `handle`, then it reads its own totals, no Redis. The writes to Redis are tested only by `check.py` on the full stack |
+
+In this demo the jobs are in the same Redis. While it is down, neither worker gets a new job, so most
+of what the library's worker loses are jobs it does after Redis is back, during the pause.
 
 ### How the lines are counted
 
@@ -130,13 +134,15 @@ done
 - It checks values, for example that one is a number. In a release build it reports a bad one and
   does not send it. In a debug build it panics, so that a test finds it.
 - It reports each problem at most once an hour. The plain worker prints a line for every failed send.
-- One more shared metric is one more definition. In the plain worker it is also a field, a method and
-  a block in `pipeline`.
+- One more shared metric is a field and a definition. In the plain worker it is a field, a method and a
+  block in `pipeline`.
 
 ### Where the plain worker is as good or better
 
 - It loses less when Redis is down. In two runs like the one below, the library's worker did 12,000
   jobs, and 8,143 and 6,146 of them reached the totals. The plain worker lost none in either.
+- It loses less when Redis is only slow. With 6,000 jobs and four stalls of half a second, 971 jobs of
+  the library's worker reached the totals. The plain worker lost none.
 - The job loop is as easy to read: `main.rs` has the same number of lines about metrics.
 - The totals are the same, also after a SIGTERM.
 - When Redis hangs at shutdown, it also gives up on the last counts after one second.

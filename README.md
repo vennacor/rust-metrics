@@ -182,7 +182,8 @@ definition of a name that differs from the first.
 invalid namespace, default label or default buckets, or if your registry already has some but not
 all of the process metrics' names.
 
-Your app needs a `tracing` subscriber, such as `tracing-subscriber`, or you will not see any report.
+Your app needs a `tracing` subscriber, such as `tracing-subscriber`, or you will not see any report. An
+app that uses `log` can turn on the `log` feature of `tracing` instead.
 
 ## Process metrics
 
