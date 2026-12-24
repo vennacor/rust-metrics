@@ -1,0 +1,11 @@
+# Changelog
+
+## Unreleased
+
+- Local counters, gauges and histograms, with the number of labels checked by the compiler.
+- Default labels, default buckets and timers.
+- `render()` returns the Prometheus text.
+- Mistakes panic in debug builds and are reported through `tracing` in release builds.
+- Process metrics on Linux.
+- Use of an existing `prometheus` registry.
+- `Metrics::fake()` with assertions for tests.
