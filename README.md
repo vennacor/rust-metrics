@@ -178,11 +178,11 @@ definition of a name that differs from the first.
 - Otherwise it is reported as a `tracing` error with the target `vennacor_metrics`, and the call does
   nothing. Each message is reported at most once an hour.
 
-Your app needs a `tracing` subscriber, such as `tracing-subscriber`, or you will not see any report.
-
 `strict(true)` or `strict(false)` on the builder overrides this. `build()` returns an error for an
 invalid namespace, default label or default buckets, or if your registry already has some but not
 all of the process metrics' names.
+
+Your app needs a `tracing` subscriber, such as `tracing-subscriber`, or you will not see any report.
 
 ## Process metrics
 

@@ -15,6 +15,7 @@ client = redis.Redis.from_url(REDIS_URL, socket_timeout=2, socket_connect_timeou
 def redis_client():
     return client
 
+
 settings.configure(
     ALLOWED_HOSTS=["*"],
     LOGGING={
