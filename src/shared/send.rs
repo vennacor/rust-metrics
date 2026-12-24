@@ -2,14 +2,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use redis::{Client, Connection, ErrorKind, Pipeline, RedisError, Script};
-use redis::{ServerError, ServerErrorKind, Value};
+use redis::{ServerError, Value};
 
 use super::{SharedMetric, text};
 use crate::definition::cut;
 
 const SCRIPT: &str = r"
 local layout = redis.pcall('GET', KEYS[4])
-if type(layout) == 'table' then return {-2, layout.err} end
+if type(layout) == 'table' then return {-3, layout.err} end
 if layout and layout ~= '1' then return {-2, layout} end
 
 for i, expected in ipairs({'hash', 'set', 'zset'}) do
@@ -114,7 +114,7 @@ impl Sender {
             .send_packed_command(&pipeline.get_packed_pipeline())
             .map_err(lost)?;
         if let Value::ServerError(error) = connection.recv_response().map_err(lost)? {
-            return Err(answer(&error));
+            return Err(refusal(&error));
         }
         let outcomes = entries
             .iter()
@@ -166,12 +166,16 @@ fn outcome(reply: Value) -> Result<Outcome, String> {
         Value::Int(1) => Ok(Outcome::Stored),
         Value::Int(0) => Ok(Outcome::Limit),
         Value::Int(-1) => Ok(Outcome::Differs),
-        Value::ServerError(error) => Ok(Outcome::Failed(answer(&error))),
+        Value::ServerError(error) => Ok(Outcome::Failed(refusal(&error))),
         Value::Array(parts) => match &parts[..] {
             [Value::Int(-2), Value::BulkString(found)] => Err(format!(
                 "the store has layout version [{}], which this version of vennacor-metrics does \
                  not support",
                 cut(&String::from_utf8_lossy(found))
+            )),
+            [Value::Int(-3), Value::BulkString(error)] => Err(format!(
+                "could not read the layout version: {}",
+                answer(&String::from_utf8_lossy(error))
             )),
             _ => Err("Redis sent an unexpected answer".to_owned()),
         },
@@ -179,17 +183,25 @@ fn outcome(reply: Value) -> Result<Outcome, String> {
     }
 }
 
-fn answer(error: &ServerError) -> String {
-    let code = error.code();
-    // Redis repeats the arguments of a command it does not know, and names the user it refuses.
-    let details = error
-        .details()
-        .filter(|_| error.kind() == Some(ServerErrorKind::ResponseError))
-        .and_then(|details| details.split(", with args").next());
-    match details {
-        Some(details) => format!("Redis answered: {code} {details}"),
-        None => format!("Redis answered: {code}"),
-    }
+fn refusal(error: &ServerError) -> String {
+    answer(&format!(
+        "{} {}",
+        error.code(),
+        error.details().unwrap_or_default()
+    ))
+}
+
+fn answer(error: &str) -> String {
+    // Redis names the user it refuses, and repeats the arguments of a command it does not know.
+    let error = error.split(", with args").next().unwrap_or_default();
+    let shown = if error.contains("permission") || error.contains("The user executing") {
+        "the user has no permission for a command or key"
+    } else if error.starts_with("ERR ") {
+        error
+    } else {
+        error.split(' ').next().unwrap_or_default()
+    };
+    format!("Redis answered: {}", shown.trim_end())
 }
 
 fn reason(error: &RedisError) -> String {

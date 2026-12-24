@@ -507,12 +507,71 @@ fn refuses_a_store_with_another_layout() {
     redis.run::<()>(&["DEL", &layout]);
     redis.run::<()>(&["HSET", &layout, "a", "b"]);
     let before = redis.dump();
-    let message = redis.send(&entries).unwrap_err();
-    assert!(message.contains("WRONGTYPE"), "{message}");
+    assert_eq!(
+        redis.send(&entries).unwrap_err(),
+        "could not read the layout version: Redis answered: WRONGTYPE"
+    );
     assert_eq!(redis.dump(), before);
 
     redis.run::<()>(&["DEL", &layout]);
     assert_eq!(redis.send(&entries[..1]).unwrap(), [Outcome::Stored]);
+}
+
+fn send_restricted(redis: &mut Redis, rules: &[&str]) -> Result<Vec<Outcome>, String> {
+    let random = |n: u8| format!("{:016x}", RandomState::new().hash_one(n));
+    let (name, password) = (random(0), random(1));
+    let info = client(&redis_url()).unwrap().get_connection_info().clone();
+    let settings = info.redis_settings().clone();
+    let settings = settings.set_username(&name).set_password(&password);
+    let client = Client::open(info.set_redis_settings(settings)).unwrap();
+    let metric = redis.metric(Kind::Histogram, "seconds", &[], &[1.0]);
+    let entries = [entry(metric, &[], histogram(&[1, 0], 1.0))];
+
+    let add = format!(">{password}");
+    let user = ["ACL", "SETUSER", &name, "on", &add, "~*", "+@all"];
+    redis.run::<()>(&[&user, rules].concat());
+    let result = Sender::new(client, TIMEOUT).send(&entries, NOW);
+    redis.run::<()>(&["ACL", "DELUSER", &name]);
+
+    let text = format!("{result:?}");
+    assert!(!text.contains(&name), "{text}");
+    assert!(!text.contains(&password), "{text}");
+    result
+}
+
+const REFUSED: &str = "Redis answered: the user has no permission for a command or key";
+
+#[test]
+fn reports_a_refused_command_without_the_user_name() {
+    for command in ["-hincrbyfloat", "-hincrby", "-type", "-zcard", "-evalsha"] {
+        let mut redis = Redis::new();
+        let failed = Outcome::Failed(REFUSED.to_owned());
+        assert_eq!(send_restricted(&mut redis, &[command]), Ok(vec![failed]));
+        assert_eq!(redis.dump(), BTreeMap::new());
+    }
+}
+
+#[test]
+fn reports_a_refused_key_without_the_user_name() {
+    let mut redis = Redis::new();
+    let keys = format!("~{}", redis.key(":*"));
+    let result = send_restricted(&mut redis, &["resetkeys", &keys]);
+    assert!(format!("{result:?}").contains(REFUSED), "{result:?}");
+    assert_eq!(redis.dump(), BTreeMap::new());
+}
+
+#[test]
+fn drops_the_batch_when_the_layout_or_script_is_refused() {
+    let mut redis = Redis::new();
+    assert_eq!(
+        send_restricted(&mut redis, &["-get"]),
+        Err(format!("could not read the layout version: {REFUSED}"))
+    );
+    assert_eq!(redis.dump(), BTreeMap::new());
+    assert_eq!(
+        send_restricted(&mut redis, &["-script"]),
+        Err(REFUSED.to_owned())
+    );
 }
 
 type Command = Vec<String>;
