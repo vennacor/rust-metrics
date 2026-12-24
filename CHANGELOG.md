@@ -9,3 +9,4 @@
 - Process metrics on Linux.
 - Use of an existing `prometheus` registry.
 - `Metrics::fake()` with assertions for tests.
+- Shared counters and histograms in Redis or Valkey, behind the `redis` feature, and `flush()`.

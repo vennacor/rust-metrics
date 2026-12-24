@@ -82,6 +82,17 @@ impl Definition {
         self.kind == other.kind && self.labels == other.labels && self.buckets == other.buckets
     }
 
+    pub(crate) fn check(&self, value: f64) -> Result<(), String> {
+        let key = &self.key;
+        if !value.is_finite() {
+            return Err(format!("metric [{key}] only takes finite numbers"));
+        }
+        if self.kind == Kind::Counter && value < 0.0 {
+            return Err(format!("counter [{key}] cannot go down"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_help(&self) -> &str {
         if self.help.is_empty() {
             &self.name

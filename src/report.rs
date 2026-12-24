@@ -20,7 +20,7 @@ impl Drop for Reporting {
 
 pub(crate) struct Reporter {
     strict: bool,
-    seen: Mutex<HashMap<String, Instant>>,
+    pub(crate) seen: Mutex<HashMap<String, Instant>>,
 }
 
 impl Reporter {

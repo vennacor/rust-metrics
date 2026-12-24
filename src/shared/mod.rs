@@ -1,13 +1,15 @@
-#[cfg_attr(not(test), expect(dead_code))]
+mod buffer;
 mod send;
 #[cfg(test)]
 mod tests;
 mod text;
 
 use std::collections::HashMap;
+use std::time::Duration;
 
 use redis::{Client, IntoConnectionInfo};
 
+pub(crate) use self::buffer::{Guard, SharedInstrument};
 use self::text::{labels, number, string};
 use crate::definition::{Definition, Kind, check_default_labels, cut, is_metric_name};
 
@@ -22,6 +24,9 @@ pub struct Shared {
     defaults: Vec<(String, String)>,
     limit: usize,
     limits: HashMap<String, usize>,
+    now: Option<u64>,
+    timeout: Duration,
+    pause: Duration,
 }
 
 impl Shared {
@@ -34,6 +39,9 @@ impl Shared {
             defaults: Vec::new(),
             limit: 1000,
             limits: HashMap::new(),
+            now: None,
+            timeout: Duration::from_millis(100),
+            pause: Duration::from_secs(30),
         }
     }
 
@@ -80,18 +88,23 @@ impl Shared {
             defaults: self.defaults,
             limit: self.limit,
             limits: self.limits,
+            now: self.now,
+            timeout: self.timeout,
+            pause: self.pause,
         })
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) struct Store {
     client: Client,
     prefix: String,
-    namespace: String,
-    defaults: Vec<(String, String)>,
+    pub(crate) namespace: String,
+    pub(crate) defaults: Vec<(String, String)>,
     limit: usize,
     limits: HashMap<String, usize>,
+    now: Option<u64>,
+    timeout: Duration,
+    pause: Duration,
 }
 
 fn client(url: &str) -> Result<Client, String> {
@@ -106,6 +119,7 @@ fn client(url: &str) -> Result<Client, String> {
 }
 
 struct SharedMetric {
+    name: String,
     keys: [String; 4],
     meta: String,
     limit: usize,
@@ -113,7 +127,6 @@ struct SharedMetric {
 }
 
 impl SharedMetric {
-    #[cfg_attr(not(test), expect(dead_code))]
     fn new(definition: &Definition, prefix: &str, limit: usize) -> Self {
         let kind = match definition.kind {
             Kind::Counter => "counter",
@@ -140,6 +153,7 @@ impl SharedMetric {
 
         bounds.push(r#""+Inf""#.to_owned());
         Self {
+            name: name.clone(),
             keys: [
                 format!("{prefix}:{kind}:{name}"),
                 format!("{prefix}{kind}_METRIC_KEYS"),

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::definition::cut;
+use crate::definition::{Definition, cut};
 use crate::metrics::Metrics;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +15,18 @@ pub(crate) struct Call {
     pub(crate) name: String,
     pub(crate) labels: Vec<(String, String)>,
     pub(crate) value: f64,
+}
+
+impl Call {
+    pub(crate) fn new(op: Op, definition: &Definition, labels: &[&str], value: f64) -> Call {
+        let values = labels.iter().map(|value| cut(value).to_owned());
+        Call {
+            op,
+            name: definition.key.clone(),
+            labels: definition.labels.iter().cloned().zip(values).collect(),
+            value,
+        }
+    }
 }
 
 #[derive(Default)]
