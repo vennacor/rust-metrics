@@ -10,3 +10,4 @@
 - Use of an existing `prometheus` registry.
 - `Metrics::fake()` with assertions for tests.
 - Shared counters and histograms in Redis or Valkey, behind the `redis` feature, and `flush()`.
+- Shared values stay in memory while Redis cannot be reached and are sent when it answers again.

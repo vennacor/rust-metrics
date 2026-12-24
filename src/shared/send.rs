@@ -76,6 +76,7 @@ pub(super) enum Outcome {
     Stored,
     Limit,
     Differs,
+    Layout(String),
     Failed(String),
 }
 
@@ -96,8 +97,12 @@ impl Sender {
         }
     }
 
-    pub(super) fn send(&mut self, entries: &[Entry], unix: u64) -> Result<Vec<Outcome>, String> {
-        let mut connection = self.ready()?;
+    pub(super) fn send(
+        &mut self,
+        mut connection: Connection,
+        entries: &[Entry],
+        unix: u64,
+    ) -> Result<Vec<Outcome>, String> {
         let mut pipeline = Pipeline::with_capacity(entries.len());
         for entry in entries {
             self.add(&mut pipeline, entry, unix);
@@ -114,7 +119,7 @@ impl Sender {
         Ok(outcomes)
     }
 
-    fn ready(&mut self) -> Result<Connection, String> {
+    pub(super) fn ready(&mut self) -> Result<Connection, String> {
         // The server may have closed an idle connection, so it is tried before values are sent.
         let kept = self.connection.take().and_then(|mut connection| {
             let reply = self.load(&mut connection).ok()?;
@@ -187,15 +192,15 @@ fn outcome(reply: Value) -> Result<Outcome, String> {
         Value::Int(-1) => Ok(Outcome::Differs),
         Value::ServerError(error) => Ok(Outcome::Failed(refusal(&error))),
         Value::Array(parts) => match &parts[..] {
-            [Value::Int(-2), Value::BulkString(found)] => Err(format!(
+            [Value::Int(-2), Value::BulkString(found)] => Ok(Outcome::Layout(format!(
                 "the store has layout version [{}], which this version of vennacor-metrics does \
                  not support",
                 cut(&String::from_utf8_lossy(found))
-            )),
-            [Value::Int(-3), Value::BulkString(error)] => Err(format!(
+            ))),
+            [Value::Int(-3), Value::BulkString(error)] => Ok(Outcome::Layout(format!(
                 "could not read the layout version: {}",
                 answer(&String::from_utf8_lossy(error))
-            )),
+            ))),
             _ => Err("Redis sent an unexpected answer".to_owned()),
         },
         _ => Err("Redis sent an unexpected answer".to_owned()),

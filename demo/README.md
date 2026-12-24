@@ -75,13 +75,12 @@ docker compose -f demo/docker-compose.yml up -d --build --wait
 | Crates it builds | 78 | 70 |
 | Wrong number of labels, shared metric | Does not compile | Does not compile |
 | Wrong number of labels, local metric | Does not compile | Panics when it records, and the worker exits. The test finds it |
-| Redis is down | A job never waits to be counted. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | A job never waits to be counted. While it cannot connect, counts stay in memory. They are lost if the worker stops first. A batch that is being sent when the connection breaks is also lost |
-| Redis stalls for a moment | It waits up to 0.1 seconds for an answer. If a send fails, its counts are dropped, and so is what is due in the next 30 seconds | It waits up to one second for an answer. It checks the connection before each batch, and if it cannot connect again, the counts stay in memory |
+| Redis is down | A job never waits to be counted. While it cannot connect, counts stay in memory. They are lost if the worker stops first. If the connection breaks while a group of up to 200 series is being sent, or the answer takes longer than a second, the group is not sent again, and the totals may already include it | A job never waits to be counted. While it cannot connect, counts stay in memory. They are lost if the worker stops first. If the connection breaks while a batch is being sent, or the answer takes longer than a second, the batch is not sent again, and the totals may already include it |
+| Redis stalls for a moment | The same as the plain worker: it waits up to one second for an answer. It checks the connection before each group, and if it cannot connect again, the counts stay in memory | It waits up to one second for an answer. It checks the connection before each batch, and if it cannot connect again, the counts stay in memory |
 | Redis answers but refuses the write, for example when it is out of memory | The refused counts are dropped. Each series is stored completely or not at all | That batch is dropped. If only some of its commands fail, it is stored in part |
 | How it is tested | `handle` with the library's fake, no Redis. The library tests its own writes to Redis | `handle`, then it reads its own totals, no Redis. The writes to Redis are tested only by `check.py` on the full stack |
 
-In this demo the jobs are in the same Redis. While it is down, neither worker gets a new job, so most
-of what the library's worker loses are jobs it does after Redis is back, during the pause.
+In this demo the jobs are in the same Redis, so neither worker gets a new job while it is down.
 
 ### How the lines are counted
 
@@ -101,7 +100,7 @@ done
 The plain worker connects with the job loop's `connect` function. Both workers have it in `main.rs`,
 so it is not counted.
 
-The library itself is 1,833 lines, counted the same way: not blank, without tests, but with its
+The library itself is 1,852 lines, counted the same way: not blank, without tests, but with its
 doc comments. Someone has to maintain them, but an app does not write them:
 
 ```bash
@@ -139,10 +138,10 @@ done
 
 ### Where the plain worker is as good or better
 
-- It loses less when Redis is down. In two runs like the one below, the library's worker did 12,000
-  jobs, and 8,143 and 6,146 of them reached the totals. The plain worker lost none in either.
-- It can also lose less when Redis is only slow. With 6,000 jobs and four stalls of half a second, 971 jobs of
-  the library's worker reached the totals. The plain worker lost none.
+- It loses no more when Redis is down. In two runs like the one below, all 12,000 jobs of both workers
+  reached the totals.
+- The same goes for a slow Redis. With 6,000 jobs, neither worker lost any in four stalls of half a
+  second or in one of a second and a half.
 - The job loop is as easy to read: `main.rs` has the same number of lines about metrics.
 - The totals are the same, also after a SIGTERM.
 - When Redis hangs at shutdown, it also gives up on the last counts after one second.

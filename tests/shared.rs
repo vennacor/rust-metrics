@@ -161,8 +161,8 @@ fn a_subscriber_may_record_shared_metrics_and_panic() {
     finished.recv_timeout(Duration::from_secs(20)).unwrap();
     let events = EVENTS.lock().unwrap();
     for expected in [
-        "could not connect to Redis: connection refused",
-        "shared metrics are paused after a failure",
+        "could not store shared metrics yet: could not connect to Redis: connection refused",
+        "dropped shared metrics: could not connect to Redis: connection refused",
         "metric [jobs_total] only takes finite numbers",
     ] {
         let found = events.iter().filter(|event| event.contains(expected));
