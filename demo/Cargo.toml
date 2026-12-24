@@ -1,3 +1,3 @@
 [workspace]
-members = ["worker"]
+members = ["worker", "worker-plain"]
 resolver = "3"

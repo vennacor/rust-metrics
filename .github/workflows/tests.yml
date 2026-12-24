@@ -71,6 +71,12 @@ jobs:
 
   demo:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [worker, worker-plain]
+    env:
+      WORKER: ${{ matrix.worker }}
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable

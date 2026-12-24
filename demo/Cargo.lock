@@ -744,6 +744,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "worker-plain"
+version = "0.1.0"
+dependencies = [
+ "prometheus",
+ "redis",
+ "serde_json",
+ "signal-hook",
+ "tiny_http",
+]
+
+[[package]]
 name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

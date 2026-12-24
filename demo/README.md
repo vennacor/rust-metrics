@@ -6,8 +6,9 @@ A small shop in two languages that counts into the same metrics:
   order it takes goes on a Redis list as a mail job.
 - `worker/` is a Rust program with this library. It takes the jobs, pretends to send the mail and
   counts the result.
+- `worker-plain/` is the same Rust program without this library, to compare the two.
 
-Both write `shop_jobs_total` to Redis, so Django's one `/metrics` page has the totals of both.
+Django and the worker both write `shop_jobs_total` to Redis, so Django's one `/metrics` page has the totals of both.
 
 ## Run it
 
@@ -56,3 +57,94 @@ docker compose -f demo/docker-compose.yml down -v
 The check needs a fresh stack. It places orders, compares the totals, then stops the worker with
 SIGTERM three times and checks that no count is lost. The worker sends what it has not sent yet
 before it exits.
+
+## With and without the library
+
+`worker-plain` does the same job with only the `prometheus` and `redis` crates. It passes the same
+check. Set `WORKER` to run it, here and in the commands above:
+
+```bash
+export WORKER=worker-plain
+docker compose -f demo/docker-compose.yml up -d --build --wait
+```
+
+| | `worker`, with the library | `worker-plain`, without it |
+| --- | --- | --- |
+| Lines of metrics code | 80 (65 + 15) | 167 (152 + 15) |
+| Crates it builds | 78 | 70 |
+| Wrong number of labels, shared metric | Does not compile | Does not compile |
+| Wrong number of labels, local metric | Does not compile | Panics when it records, and the worker exits. The test finds it |
+| Redis is down | Jobs are not held up. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | Jobs are not held up. Counts stay in memory until it can connect again. A batch that fails halfway is dropped |
+| How it is tested | `handle` with the library's fake, no Redis | `handle`, then it reads its own totals, no Redis |
+
+### How the lines are counted
+
+Counted are the lines of `src/metrics.rs` that are not blank, plus the lines of `src/main.rs` that
+mention `metrics`. Tests are left out. `tracing_subscriber::fmt::init()` in the library's worker also
+counts, because it is only there to show the library's reports. A call that is split over several
+lines counts once in `main.rs`. From the root of the repository:
+
+```bash
+for w in worker worker-plain; do
+  echo "$w"
+  awk '/^#\[cfg\(test\)\]/ { exit } NF' "demo/$w/src/metrics.rs" | wc -l
+  awk '/^#\[cfg\(test\)\]/ { exit } /metrics|tracing_subscriber::fmt::init/' "demo/$w/src/main.rs" | wc -l
+done
+```
+
+The plain worker connects with the job loop's `connect` function. Both workers have it in `main.rs`,
+so it is not counted.
+
+The crates, without the worker itself:
+
+```bash
+for w in worker worker-plain; do
+  cargo tree --locked --manifest-path demo/Cargo.toml -p "$w" -e normal \
+    --target x86_64-unknown-linux-gnu --prefix none --no-dedupe | sort -u | grep -vc '^worker'
+done
+```
+
+### What only the library does
+
+- It refuses to write when the metric in Redis has other labels or buckets, or when the store has
+  another layout version. The plain worker does not look and adds its values anyway.
+- It ties the label names to the number of values. In the plain worker both are written by hand in
+  `pipeline`. If they do not match, a wrong series ends up in Redis and nothing reports it.
+- It limits the number of series. The plain worker has no limit. That is safe here because its label
+  values are fixed, but not with a label like a user id.
+- It writes any label text the way the other languages do: cut to 200 characters, with `/` and
+  letters like `é` escaped. The plain worker is only right for simple text like `mail`.
+- It reports bad values, such as one that is not a number, and does not send them.
+- `flush()` waits at most one second. In the plain worker it waits for Redis timeouts of one second
+  each, which can add up to a few seconds.
+- It reports each problem at most once an hour. The plain worker prints a line for every failed send.
+- One more shared metric is one more definition. In the plain worker it is also a field, a method and
+  a block in `pipeline`.
+
+### Where the plain worker is as good or better
+
+- It loses less when Redis is down. In two runs like the one below, the library's worker did 12,000
+  jobs, and 8,143 and 6,146 of them reached the totals. The plain worker lost none in either.
+- The job loop is as easy to read: `main.rs` has the same number of lines about metrics.
+- The totals are the same, also after a SIGTERM.
+- The test needs no Redis and is about as long.
+- It has fewer crates and needs no log setup.
+- There is no library to learn, to keep up to date or to wait for when something must change. All of
+  the code is in one file.
+
+To see what is lost, start a fresh stack with one of the workers and stop Redis for 10 seconds while
+it has work:
+
+```bash
+compose() { docker compose -f demo/docker-compose.yml "$@"; }
+compose exec -T redis redis-cli eval \
+  'for i = 1, 12000 do redis.call("RPUSH", "jobs", "{\"id\":1,\"fail\":false}") end' 0
+sleep 5; compose stop redis; sleep 10; compose start redis
+```
+
+After about a minute and a half, compare the jobs the worker did with the shared total:
+
+```bash
+curl -s http://127.0.0.1:9100/metrics | grep worker_mail_seconds_count
+curl -s http://127.0.0.1:8000/metrics | grep shop_job_seconds_count
+```
