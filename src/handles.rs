@@ -8,6 +8,7 @@ use prometheus::core::{Collector, Desc, Metric};
 use prometheus::proto::{MetricFamily, MetricType};
 
 use crate::definition::{Definition, Kind, cut};
+use crate::fake::{Call, Calls, Op};
 use crate::report::Reporter;
 
 pub(crate) trait Series: Metric + Clone + 'static {
@@ -49,6 +50,7 @@ pub(crate) struct Instrument<S> {
     definition: Definition,
     desc: Desc,
     reporter: Arc<Reporter>,
+    calls: Option<Arc<Calls>>,
     series: RwLock<HashMap<Vec<String>, S>>,
 }
 
@@ -56,6 +58,7 @@ impl<S: Series> Instrument<S> {
     pub(crate) fn new(
         definition: Definition,
         reporter: Arc<Reporter>,
+        calls: Option<Arc<Calls>>,
     ) -> prometheus::Result<Instrument<S>> {
         let defaults = definition.defaults.iter().map(|(name, _)| name);
         // All labels are variable here, so the registry refuses any other metric with this name.
@@ -69,6 +72,7 @@ impl<S: Series> Instrument<S> {
             definition,
             desc,
             reporter,
+            calls,
             series: RwLock::default(),
         };
         if instrument.definition.labels.is_empty() {
@@ -78,7 +82,7 @@ impl<S: Series> Instrument<S> {
     }
 
     #[track_caller]
-    fn record(&self, labels: &[&str], value: f64, apply: impl FnOnce(&S)) {
+    fn record(&self, op: Op, labels: &[&str], value: f64, apply: impl FnOnce(&S)) {
         let key = &self.definition.key;
         if !value.is_finite() {
             return self
@@ -91,10 +95,25 @@ impl<S: Series> Instrument<S> {
                 .mistake(format!("counter [{key}] cannot go down"));
         }
         match self.series(labels) {
-            Ok(series) => apply(&series),
+            Ok(series) => {
+                apply(&series);
+                if let Some(calls) = &self.calls {
+                    calls.add(self.call(op, labels, value));
+                }
+            }
             Err(_) => self
                 .reporter
                 .mistake(format!("metric [{key}] could not add a series")),
+        }
+    }
+
+    fn call(&self, op: Op, labels: &[&str], value: f64) -> Call {
+        let values = labels.iter().map(|value| cut(value).to_owned());
+        Call {
+            op,
+            name: self.definition.key.clone(),
+            labels: self.definition.labels.iter().cloned().zip(values).collect(),
+            value,
         }
     }
 
@@ -140,9 +159,9 @@ struct Handle<S> {
 
 impl<S: Series> Handle<S> {
     #[track_caller]
-    fn record(&self, labels: &[&str], value: f64, apply: impl FnOnce(&S)) {
+    fn record(&self, op: Op, labels: &[&str], value: f64, apply: impl FnOnce(&S)) {
         if let Some(instrument) = &self.instrument {
-            instrument.record(labels, value, apply);
+            instrument.record(op, labels, value, apply);
         }
     }
 }
@@ -207,7 +226,8 @@ impl<const N: usize> Counter<N> {
     /// Adds `by`, which must be finite and not negative.
     #[track_caller]
     pub fn inc_by(&self, labels: [&str; N], by: f64) {
-        self.0.record(&labels, by, |counter| counter.inc_by(by));
+        self.0
+            .record(Op::Increment, &labels, by, |counter| counter.inc_by(by));
     }
 }
 
@@ -221,7 +241,8 @@ impl<const N: usize> Gauge<N> {
     /// Adds `by`, which must be finite.
     #[track_caller]
     pub fn inc_by(&self, labels: [&str; N], by: f64) {
-        self.0.record(&labels, by, |gauge| gauge.add(by));
+        self.0
+            .record(Op::Increment, &labels, by, |gauge| gauge.add(by));
     }
 
     /// Subtracts one.
@@ -239,7 +260,8 @@ impl<const N: usize> Gauge<N> {
     /// Replaces the value with `value`, which must be finite.
     #[track_caller]
     pub fn set(&self, labels: [&str; N], value: f64) {
-        self.0.record(&labels, value, |gauge| gauge.set(value));
+        self.0
+            .record(Op::Set, &labels, value, |gauge| gauge.set(value));
     }
 }
 
@@ -247,8 +269,9 @@ impl<const N: usize> Histogram<N> {
     /// Counts one observation of `value`, which must be finite.
     #[track_caller]
     pub fn observe(&self, labels: [&str; N], value: f64) {
-        self.0
-            .record(&labels, value, |histogram| histogram.observe(value));
+        self.0.record(Op::Observe, &labels, value, |histogram| {
+            histogram.observe(value)
+        });
     }
 
     /// Runs `run`, observes how many seconds it took and returns its value. A closure that panics

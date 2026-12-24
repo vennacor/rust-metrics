@@ -7,6 +7,7 @@ use prometheus::proto::MetricType;
 use prometheus::{Registry, TextEncoder};
 
 use crate::definition::{Definition, are_buckets, cut, is_label_name, is_metric_name};
+use crate::fake::{Calls, Fake};
 use crate::handles::{Counter, Exported, Gauge, Histogram, Instrument, Series};
 use crate::report::Reporter;
 
@@ -38,6 +39,7 @@ pub struct Builder {
     process_metrics: bool,
     registry: Registry,
     strict: bool,
+    calls: Option<Arc<Calls>>,
 }
 
 impl Builder {
@@ -58,12 +60,16 @@ impl Builder {
 
     /// Adds the memory, CPU, thread and file descriptor metrics of this process, without the
     /// namespace. They exist only on Linux; elsewhere this does nothing.
+    /// It adds nothing if the registry already has a process metric's name, and
+    /// [`Builder::build`] may then fail.
     pub fn process_metrics(mut self) -> Self {
         self.process_metrics = true;
         self
     }
 
     /// Uses an existing registry, so the app's own `prometheus` metrics are rendered too.
+    /// A collector of the app's own must use handles created earlier, and not define metrics while
+    /// it collects.
     pub fn registry(mut self, registry: Registry) -> Self {
         self.registry = registry;
         self
@@ -107,6 +113,7 @@ impl Builder {
             registry: self.registry,
             reporter: Arc::new(Reporter::new(self.strict)),
             instruments: Mutex::default(),
+            calls: self.calls,
         })))
     }
 }
@@ -135,6 +142,7 @@ struct Inner {
     registry: Registry,
     reporter: Arc<Reporter>,
     instruments: Mutex<HashMap<String, Defined>>,
+    calls: Option<Arc<Calls>>,
 }
 
 struct Defined {
@@ -157,7 +165,19 @@ impl Metrics {
             process_metrics: false,
             registry: Registry::new(),
             strict: cfg!(debug_assertions),
+            calls: None,
         }
+    }
+
+    /// Returns metrics for a test, which are always strict and have no namespace or default labels.
+    pub fn fake() -> Fake {
+        let calls = Arc::new(Calls::default());
+        let mut builder = Metrics::builder("").strict(true);
+        builder.calls = Some(calls.clone());
+        let metrics = builder
+            .build()
+            .expect("a fake has no setting that can fail");
+        Fake::new(metrics, calls)
     }
 
     /// Defines a counter, or returns the one already defined this way.
@@ -209,6 +229,17 @@ impl Metrics {
 
     /// Does nothing yet: everything recorded so far is already in [`Metrics::render`].
     pub fn flush(&self) {}
+
+    pub(crate) fn label_names(&self, name: &str) -> Option<Vec<String>> {
+        let instruments = self
+            .0
+            .instruments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        instruments
+            .get(name)
+            .map(|defined| defined.definition.labels.clone())
+    }
 
     #[track_caller]
     fn define<S: Series>(
@@ -264,7 +295,8 @@ impl Inner {
             return Arc::downcast(defined.instrument.clone()).map_err(|_| different());
         }
 
-        let instrument = Instrument::new(definition.clone(), self.reporter.clone())
+        let reporter = self.reporter.clone();
+        let instrument = Instrument::new(definition.clone(), reporter, self.calls.clone())
             .map_err(|_| format!("metric [{name}] could not be created"))?;
         let instrument = Arc::new(instrument);
         self.registry

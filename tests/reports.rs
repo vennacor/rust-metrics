@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::fmt::{Debug, Write};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Once;
 
 use tracing::field::{Field, Visit};
@@ -11,6 +12,7 @@ thread_local! {
     static EVENTS: RefCell<Vec<(String, Level, String)>> = const { RefCell::new(Vec::new()) };
     static RECORDING: RefCell<Option<Metrics>> = const { RefCell::new(None) };
     static MISTAKES: Cell<usize> = const { Cell::new(0) };
+    static PANICKING: Cell<bool> = const { Cell::new(false) };
 }
 
 struct Message(String);
@@ -45,6 +47,9 @@ impl Subscriber for Collect {
         EVENTS.with_borrow_mut(|events| {
             events.push((metadata.target().to_owned(), *metadata.level(), message.0));
         });
+        if PANICKING.replace(false) {
+            panic!("the subscriber failed");
+        }
 
         let recording = RECORDING.with_borrow(Clone::clone);
         if let Some(metrics) = recording {
@@ -85,6 +90,36 @@ fn a_mistake_is_one_error_event() {
     assert!(message.contains("jobs_total"), "{message}");
     assert!(!message.contains("secret"), "{message}");
     assert!(!message.contains("7.25"), "{message}");
+}
+
+#[test]
+fn no_message_holds_a_value() {
+    let metrics = lenient();
+    let jobs = metrics.counter("jobs_total", "Jobs", ["queue"]);
+    jobs.inc_by(["secret"], f64::NEG_INFINITY);
+    metrics.histogram("seconds", "Seconds", [], &[7.25]);
+    metrics.histogram("seconds", "Seconds", [], &[9.5]);
+
+    let events = events();
+    assert_eq!(events.len(), 2);
+    for (_, _, message) in &events {
+        for value in ["secret", "inf", "7.25", "9.5"] {
+            assert!(!message.contains(value), "{message}");
+        }
+    }
+}
+
+#[test]
+fn a_subscriber_that_panics_once_does_not_silence_later_reports() {
+    let metrics = lenient();
+    let jobs = metrics.counter("jobs_total", "Jobs", []);
+    PANICKING.set(true);
+    let refused = catch_unwind(AssertUnwindSafe(|| jobs.inc_by([], -1.0)));
+    assert!(refused.is_err());
+    events();
+
+    jobs.inc_by([], f64::NAN);
+    assert_eq!(events().len(), 1);
 }
 
 #[test]
