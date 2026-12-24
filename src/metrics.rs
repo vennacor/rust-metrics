@@ -49,7 +49,7 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// Adds a label with a fixed value to every metric.
+    /// Adds a label with a fixed value to every local metric.
     pub fn default_label(mut self, name: &str, value: &str) -> Self {
         self.defaults.push((name.to_owned(), cut(value).to_owned()));
         self
@@ -195,8 +195,8 @@ struct Defined {
 pub struct Metrics(Arc<Inner>);
 
 impl Metrics {
-    /// Starts the settings. The namespace is put before every metric name with an underscore; an
-    /// empty one leaves names as they are.
+    /// Starts the settings. The namespace is put before the name of every local metric with an
+    /// underscore; an empty one leaves names as they are.
     pub fn builder(namespace: &str) -> Builder {
         Builder {
             namespace: namespace.to_owned(),

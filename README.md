@@ -131,7 +131,8 @@ the totals too low, never too high. Reports are `tracing` errors, as described u
 
 `flush()` sends what was recorded so far and waits for that at most one second. Dropping the last
 `Metrics` and shared handle does the same, but a signal or `std::process::exit` drops nothing. So
-call `flush()` before you exit, here with the `signal-hook` crate:
+call `flush()` at the end of `main` and before any other exit, here on a signal with the
+`signal-hook` crate:
 
 ```rust,no_run
 use signal_hook::{consts::SIGTERM, iterator::Signals};
@@ -143,12 +144,17 @@ let metrics = Metrics::builder("mailer")
     .expect("valid metrics settings");
 
 let mut signals = Signals::new([SIGTERM]).expect("signal handler");
+let on_signal = metrics.clone();
 std::thread::spawn(move || {
     if signals.forever().next().is_some() {
-        metrics.flush();
+        on_signal.flush();
         std::process::exit(0);
     }
 });
+
+// The app's work goes here.
+
+metrics.flush();
 ```
 
 `flush()` blocks its thread. In async code, run it where blocking is allowed, for example with

@@ -93,17 +93,16 @@ impl Held {
     }
 
     fn forget_pruned(&mut self) {
-        while self.metric.limit > 0 && self.accepted > self.metric.limit {
-            let accepted = self
-                .series
-                .iter()
-                .filter(|(_, held)| held.accepted.is_some());
-            let Some((oldest, _)) = accepted.min_by_key(|(_, held)| held.accepted) else {
-                return;
-            };
-            let oldest = oldest.clone();
-            self.accept(&oldest, None);
-            self.remove_unused(&oldest);
+        let excess = self.accepted.saturating_sub(self.metric.limit);
+        if self.metric.limit == 0 || excess == 0 {
+            return;
+        }
+        let accepted = |(member, held): (&String, &Series)| Some((held.accepted?, member.clone()));
+        let mut oldest: Vec<_> = self.series.iter().filter_map(accepted).collect();
+        oldest.sort_unstable();
+        for (_, member) in &oldest[..excess] {
+            self.accept(member, None);
+            self.remove_unused(member);
         }
     }
 
