@@ -35,10 +35,10 @@ local limit = tonumber(ARGV[1])
 if limit > 0 and not redis.call('ZSCORE', KEYS[3], ARGV[3])
     and redis.call('ZCARD', KEYS[3]) >= limit then return 0 end
 
-local fields = {}
+local fields, old = {}, {}
 for i = 5, #ARGV, 2 do fields[#fields + 1] = ARGV[i] end
-local old = redis.call('HMGET', KEYS[1], unpack(fields))
 for i, field in ipairs(fields) do
+    old[i] = redis.call('HGET', KEYS[1], field)
     local command = i == 1 and 'HINCRBYFLOAT' or 'HINCRBY'
     local reply = redis.pcall(command, KEYS[1], field, ARGV[4 + 2 * i])
     if type(reply) == 'table' and reply.err then
@@ -97,31 +97,50 @@ impl Sender {
     }
 
     pub(super) fn send(&mut self, entries: &[Entry], unix: u64) -> Result<Vec<Outcome>, String> {
-        let mut connection = match self.connection.take() {
-            Some(connection) => connection,
-            None => self
-                .connect()
-                .map_err(|error| format!("could not connect to Redis: {}", reason(&error)))?,
-        };
-        let mut pipeline = Pipeline::with_capacity(entries.len() + 1);
-        pipeline.load_script(&self.script);
+        let mut connection = self.ready()?;
+        let mut pipeline = Pipeline::with_capacity(entries.len());
         for entry in entries {
             self.add(&mut pipeline, entry, unix);
         }
 
-        let lost = |error| format!("lost the connection to Redis: {}", reason(&error));
         connection
             .send_packed_command(&pipeline.get_packed_pipeline())
             .map_err(lost)?;
-        if let Value::ServerError(error) = connection.recv_response().map_err(lost)? {
-            return Err(refusal(&error));
-        }
         let outcomes = entries
             .iter()
             .map(|_| outcome(connection.recv_response().map_err(lost)?))
             .collect::<Result<_, _>>()?;
         self.connection = Some(connection);
         Ok(outcomes)
+    }
+
+    fn ready(&mut self) -> Result<Connection, String> {
+        // The server may have closed an idle connection, so it is tried before values are sent.
+        let kept = self.connection.take().and_then(|mut connection| {
+            let reply = self.load(&mut connection).ok()?;
+            Some((connection, reply))
+        });
+        let (connection, reply) = match kept {
+            Some(kept) => kept,
+            None => {
+                let mut connection = self
+                    .connect()
+                    .map_err(|error| format!("could not connect to Redis: {}", reason(&error)))?;
+                let reply = self.load(&mut connection).map_err(lost)?;
+                (connection, reply)
+            }
+        };
+        match reply {
+            Value::ServerError(error) => Err(refusal(&error)),
+            _ => Ok(connection),
+        }
+    }
+
+    fn load(&self, connection: &mut Connection) -> Result<Value, RedisError> {
+        let mut pipeline = Pipeline::new();
+        pipeline.load_script(&self.script);
+        connection.send_packed_command(&pipeline.get_packed_pipeline())?;
+        connection.recv_response()
     }
 
     fn connect(&self) -> Result<Connection, RedisError> {
@@ -202,6 +221,10 @@ fn answer(error: &str) -> String {
         error.split(' ').next().unwrap_or_default()
     };
     format!("Redis answered: {}", shown.trim_end())
+}
+
+fn lost(error: RedisError) -> String {
+    format!("lost the connection to Redis: {}", reason(&error))
 }
 
 fn reason(error: &RedisError) -> String {

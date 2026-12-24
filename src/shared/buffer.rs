@@ -94,7 +94,7 @@ impl Held {
 
     fn forget_pruned(&mut self) {
         let excess = self.accepted.saturating_sub(self.metric.limit);
-        if self.metric.limit == 0 || excess == 0 {
+        if excess == 0 {
             return;
         }
         let accepted = |(member, held): (&String, &Series)| Some((held.accepted?, member.clone()));
@@ -236,8 +236,8 @@ impl Buffer {
                     Some(format!("metric [{name}] could not be stored: {reason}"))
                 }
             };
-            let stored = problem.is_none().then_some(number);
-            state.metrics[metrics[index]].accept(&entry.member, stored);
+            let counted = problem.is_none() && entry.metric.limit > 0;
+            state.metrics[metrics[index]].accept(&entry.member, counted.then_some(number));
             messages.extend(problem);
         }
         for (entry, metric) in entries.iter().zip(metrics) {

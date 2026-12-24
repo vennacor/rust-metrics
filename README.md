@@ -122,10 +122,11 @@ for new series once a metric has reached its limit.
 ### When Redis is down
 
 Recording never waits for Redis. It adds to totals in memory, and one background thread sends them
-every second. If that fails, the thread reports it, drops the values and tries again after 30
-seconds. Values recorded in that time are dropped too. Nothing is sent twice, so an outage can make
-the totals too low, never too high. Reports are `tracing` errors, as described under
-[Mistakes and strict mode](#mistakes-and-strict-mode), and never a panic.
+every second. If that fails, the thread reports it, drops those values and pauses for 30 seconds.
+What is due to be sent during the pause is dropped too. Values still in memory when it ends are sent
+as usual. Nothing is sent twice, so an outage can make the totals too low, never too high. Reports
+are `tracing` errors, as described under [Mistakes and strict mode](#mistakes-and-strict-mode), and
+never a panic.
 
 ### Shutdown
 

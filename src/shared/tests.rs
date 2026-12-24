@@ -360,6 +360,17 @@ fn refuses_a_new_series_over_the_limit() {
     assert_eq!(outcomes, [Outcome::Stored]);
 }
 
+#[test]
+fn stores_a_histogram_with_thousands_of_filled_buckets() {
+    let mut redis = Redis::new();
+    let bounds: Vec<f64> = (1..=8192).map(f64::from).collect();
+    let metric = redis.metric(Kind::Histogram, "seconds", &[], &bounds);
+    let entries = [entry(metric, &[], histogram(&[1; 8193], 1.0))];
+    assert_eq!(redis.send(&entries).unwrap(), [Outcome::Stored]);
+    let hash = redis.key(":histogram:app_seconds");
+    assert_eq!(redis.run::<u64>(&["HLEN", &hash]), 8195);
+}
+
 const FIRST: &str = r#"{"b":1,"labelValues":[]}"#;
 const SECOND: &str = r#"{"b":2,"labelValues":[]}"#;
 const SUM: &str = r#"{"b":"sum","labelValues":[]}"#;
@@ -613,18 +624,28 @@ fn stub(
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("redis://user:secret@{}", listener.local_addr().unwrap());
     let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut commands = Vec::new();
-        while let Some(command) = read_command(&mut reader) {
-            if let Some(answer) = answer(commands.len(), &command) {
-                stream.write_all(answer.as_bytes()).unwrap();
-            }
-            commands.push(command);
-        }
-        commands
+        let (stream, _) = listener.accept().unwrap();
+        serve(&stream, usize::MAX, answer)
     });
     (url, server)
+}
+
+fn serve(
+    mut stream: &TcpStream,
+    count: usize,
+    answer: impl Fn(usize, &Command) -> Option<&'static str>,
+) -> Vec<Command> {
+    let mut reader = BufReader::new(stream);
+    let mut commands = Vec::new();
+    while commands.len() < count
+        && let Some(command) = read_command(&mut reader)
+    {
+        if let Some(answer) = answer(commands.len(), &command) {
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+        commands.push(command);
+    }
+    commands
 }
 
 fn some_entries(count: usize) -> Vec<Entry> {
@@ -697,6 +718,38 @@ fn gives_up_when_the_server_stops_answering() {
         assert!(start.elapsed() < 2 * timeout, "{:?}", start.elapsed());
         assert_eq!(message, "lost the connection to Redis: timed out");
         server.join().unwrap();
+    }
+}
+
+#[test]
+fn connects_again_when_an_idle_connection_was_lost() {
+    for silent in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("redis://user:secret@{}", listener.local_addr().unwrap());
+        let (closed, wait) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (first, _) = listener.accept().unwrap();
+            let mut commands = serve(&first, 3, |index, _| stored(index));
+            let first = silent.then_some(first);
+            closed.send(()).unwrap();
+            let (second, _) = listener.accept().unwrap();
+            commands.extend(serve(&second, usize::MAX, |index, _| stored(index)));
+            drop(first);
+            commands
+        });
+        let mut sender = Sender::new(client(&url).unwrap(), Duration::from_millis(500));
+        assert_eq!(
+            sender.send(&some_entries(1), NOW),
+            Ok(vec![Outcome::Stored])
+        );
+        wait.recv().unwrap();
+        let outcomes = sender.send(&some_entries(2), NOW).unwrap();
+        assert_eq!(outcomes, [Outcome::Stored, Outcome::Stored]);
+        drop(sender);
+        let sent = server.join().unwrap();
+        let names: Vec<_> = sent.iter().map(|command| command[0].as_str()).collect();
+        let expected = "AUTH SCRIPT EVALSHA AUTH SCRIPT EVALSHA EVALSHA";
+        assert_eq!(names.join(" "), expected);
     }
 }
 
@@ -963,13 +1016,47 @@ fn connects_again_after_the_pause() {
     metrics.flush();
     proxy.down.store(false, Ordering::SeqCst);
     assert_eq!(redis.total("[]").unwrap(), "1");
-    assert_eq!(proxy.connections.load(Ordering::SeqCst), 1);
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 2);
 
     thread::sleep(Duration::from_millis(300));
     jobs.inc_by([], 100.0);
     metrics.flush();
     assert_eq!(redis.total("[]").unwrap(), "101");
-    assert_eq!(proxy.connections.load(Ordering::SeqCst), 2);
+    assert_eq!(proxy.connections.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn loses_nothing_when_redis_closes_an_idle_connection() {
+    let mut redis = Redis::new();
+    let metrics = redis.metrics(&redis_url(), |shared| shared);
+    let jobs = metrics.shared_counter("jobs_total", "Jobs", []);
+    jobs.inc([]);
+    metrics.flush();
+    let clients: String = redis.run(&["CLIENT", "LIST"]);
+    let senders = clients.lines().filter(|line| line.contains(" cmd=evalsha"));
+    let ids: Vec<_> = senders
+        .map(|line| line.split(' ').next().unwrap().replace("id=", ""))
+        .collect();
+    assert!(!ids.is_empty());
+    for id in ids {
+        redis.run::<u64>(&["CLIENT", "KILL", "ID", &id]);
+    }
+    jobs.inc_by([], 10.0);
+    metrics.flush();
+    assert_eq!(redis.total("[]").unwrap(), "11");
+    assert_eq!(reports(&metrics), [""; 0]);
+}
+
+#[test]
+fn keeps_no_stored_series_in_memory_without_a_limit() {
+    let mut redis = Redis::new();
+    let metrics = redis.metrics(&redis_url(), |shared| shared.max_series(0));
+    let jobs = metrics.shared_counter("jobs_total", "Jobs", ["queue"]);
+    jobs.inc(["a"]);
+    jobs.inc(["b"]);
+    metrics.flush();
+    assert_eq!(redis.total(r#"["b"]"#).unwrap(), "1");
+    assert_eq!(held(&metrics), 0);
 }
 
 #[test]
@@ -1165,7 +1252,7 @@ fn flush_and_drop_wait_for_a_slow_batch() {
 fn drops_the_rest_of_a_batch_after_a_failure() {
     let redis = Redis::new();
     let (url, server) =
-        stub(|index, command| (index < 202).then(|| is_answered(index, command)).flatten());
+        stub(|index, command| (index < 203).then(|| is_answered(index, command)).flatten());
     let metrics = redis.metrics(&url, |mut shared| {
         shared.timeout = Duration::from_millis(300);
         shared
