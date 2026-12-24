@@ -1152,7 +1152,6 @@ fn keeps_values_while_the_script_is_refused_and_drops_refused_writes() {
     assert_eq!(reports(&metrics), [kept]);
     metrics.guard().0.reporter.seen.lock().unwrap().clear();
     redis.run::<()>(&["ACL", "SETUSER", &name, "+script", "-evalsha"]);
-    jobs.inc([]);
     metrics.flush();
     let dropped = format!("dropped values of metric [app_jobs_total]: {REFUSED}");
     assert_eq!(reports(&metrics), [dropped]);
