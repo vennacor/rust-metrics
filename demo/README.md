@@ -61,8 +61,8 @@ before it exits.
 
 ## With and without the library
 
-`worker-plain` does the same job with only the `prometheus` and `redis` crates. It passes the same
-check. Set `WORKER` to run it, here and in the commands above:
+`worker-plain` does the same job with the `prometheus` and `redis` crates in place of the library. It
+passes the same check. Set `WORKER` to run it, here and in the commands above:
 
 ```bash
 export WORKER=worker-plain
@@ -75,7 +75,7 @@ docker compose -f demo/docker-compose.yml up -d --build --wait
 | Crates it builds | 78 | 70 |
 | Wrong number of labels, shared metric | Does not compile | Does not compile |
 | Wrong number of labels, local metric | Does not compile | Panics when it records, and the worker exits. The test finds it |
-| Redis is down | Jobs are not held up. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | Jobs are not held up. While it cannot connect, counts stay in memory. They are lost only if the worker stops first |
+| Redis is down | Jobs are not held up. Counts are dropped until sending works again, with a pause of 30 seconds after a failure | Jobs are not held up. While it cannot connect, counts stay in memory. They are lost if the worker stops first. A batch that is being sent when the connection breaks is also lost |
 | Redis answers but refuses the write, for example when it is out of memory | The refused counts are dropped. Each series is stored completely or not at all | That batch is dropped. If only some of its commands fail, it is stored in part |
 | How it is tested | `handle` with the library's fake, no Redis. The library tests its own writes to Redis | `handle`, then it reads its own totals, no Redis. The writes to Redis are tested only by `check.py` on the full stack |
 
