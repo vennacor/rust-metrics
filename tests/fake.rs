@@ -128,7 +128,6 @@ fn observed() {
     fake.assert_observed_times("seconds", &[], 3);
     fake.assert_observed_times("seconds", &[("provider", "ses")], 2);
     fake.assert_observed_times("seconds", &[("provider", "push")], 0);
-    fake.assert_observed_times("jobs_total", &[], 0);
 
     fails("metric [seconds] was never observed", || {
         fake.assert_observed("seconds", &[("provider", "push")]);

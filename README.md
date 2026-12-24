@@ -59,7 +59,7 @@ jobs.inc(["mail", "done"]);
 ```
 
 Keep label values few. A user id or a full URL makes a new series each time, and local metrics have
-no series limit. Values are cut to 200 characters.
+no series limit. Label values are cut to 200 characters.
 
 ## Serving the metrics
 
@@ -84,7 +84,8 @@ definition of a name that differs from the first.
   nothing. Each message is reported at most once an hour.
 
 `strict(true)` or `strict(false)` on the builder overrides this. `build()` returns an error for an
-invalid namespace, default label or default buckets.
+invalid namespace, default label or default buckets, or if your registry has another metric with the
+name of a process metric.
 
 ## Process metrics
 
