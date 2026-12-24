@@ -13,7 +13,11 @@ It is not on crates.io yet, so add it from git:
 vennacor-metrics = { git = "https://github.com/vennacor/rust-metrics" }
 ```
 
-It needs Rust 1.88 or newer.
+It needs Rust 1.88 or newer. [Shared metrics](#shared-metrics) also need the `redis` feature:
+
+```toml
+vennacor-metrics = { git = "https://github.com/vennacor/rust-metrics", features = ["redis"] }
+```
 
 ## Local metrics
 
@@ -74,6 +78,97 @@ fn metrics_route(metrics: &Metrics) -> Result<(&'static str, String), Error> {
 }
 ```
 
+## Shared metrics
+
+Shared counters and histograms add up in Redis or Valkey, together with those of other processes and
+of apps that use another library of the standard. They need the `redis` feature.
+
+```rust,no_run
+use vennacor_metrics::{Metrics, Shared};
+
+let metrics = Metrics::builder("mailer")
+    .shared(
+        Shared::new("redis://127.0.0.1:6379/0")
+            .prefix("metrics:")
+            .namespace("shop")
+            .default_label("environment", "production")
+            .max_series(1000),
+    )
+    .build()
+    .expect("valid metrics settings");
+
+let orders = metrics.shared_counter("orders_total", "Orders", ["status"]);
+orders.inc(["paid"]);
+
+let seconds = metrics.shared_histogram("order_seconds", "Time to order", ["status"], &[0.1, 1.0]);
+seconds.observe(["paid"], 0.2);
+```
+
+Shared metrics use the namespace and default labels of `Shared`, not those of the builder. To add up
+with another app, these must be the same in both:
+
+- the Redis server and database number
+- the prefix and the namespace
+- the metric's name, type and label names, with the labels in the same order
+- the names of the default labels, in the same order
+- the buckets of a histogram
+- the series limit: `max_series`, or `max_series_for` for one metric
+
+A definition that differs from the stored one is reported, and its values are dropped. So are values
+for new series once a metric has reached its limit.
+
+`render()` does not contain shared metrics. Serving the shared totals is the job of the other app.
+
+### When Redis is down
+
+Recording never waits for Redis. It adds to totals in memory, and one background thread sends them
+every second. If that fails, the thread reports it, drops those values and pauses for 30 seconds.
+What is due to be sent during the pause is dropped too. Values still in memory when it ends are sent
+as usual. Nothing is sent twice, so an outage can make the totals too low, never too high. Reports
+are `tracing` errors, as described under [Mistakes and strict mode](#mistakes-and-strict-mode), and
+never a panic.
+
+### Shutdown
+
+`flush()` sends what was recorded so far and waits for that at most one second. Dropping the last
+`Metrics` and shared handle does the same, but a signal or `std::process::exit` drops nothing. So
+call `flush()` at the end of `main` and before any other exit, here on a signal with the
+`signal-hook` crate:
+
+```rust,no_run
+use signal_hook::{consts::SIGTERM, iterator::Signals};
+use vennacor_metrics::{Metrics, Shared};
+
+let metrics = Metrics::builder("mailer")
+    .shared(Shared::new("redis://127.0.0.1:6379").namespace("shop"))
+    .build()
+    .expect("valid metrics settings");
+
+let mut signals = Signals::new([SIGTERM]).expect("signal handler");
+let on_signal = metrics.clone();
+std::thread::spawn(move || {
+    if signals.forever().next().is_some() {
+        on_signal.flush();
+        std::process::exit(0);
+    }
+});
+
+// The app's work goes here.
+
+metrics.flush();
+```
+
+`flush()` blocks its thread. In async code, run it where blocking is allowed, for example with
+`tokio::task::spawn_blocking(move || metrics.flush()).await`. The same goes for dropping the last
+handle.
+
+### Not supported
+
+- shared gauges
+- Redis Cluster and Sentinel
+- encrypted connections (`rediss://`)
+- reading, pruning or wiping the shared totals
+
 ## Mistakes and strict mode
 
 A mistake is, for example, a counter that goes down, a value that is not finite, or a second
@@ -123,7 +218,7 @@ that records metrics: define its metrics before the first scrape.
 ## Testing
 
 `Metrics::fake()` remembers what was recorded. It is always strict, and has no namespace and no
-default labels.
+default labels. Shared metrics work on it without settings and without Redis.
 
 ```rust
 use vennacor_metrics::Metrics;

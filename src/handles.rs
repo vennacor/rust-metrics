@@ -10,6 +10,8 @@ use prometheus::proto::{MetricFamily, MetricType};
 use crate::definition::{Definition, Kind, cut};
 use crate::fake::{Call, Calls, Op};
 use crate::report::Reporter;
+#[cfg(feature = "redis")]
+use crate::shared::SharedInstrument;
 
 pub(crate) trait Series: Metric + Clone + 'static {
     const KIND: Kind;
@@ -83,37 +85,20 @@ impl<S: Series> Instrument<S> {
 
     #[track_caller]
     fn record(&self, op: Op, labels: &[&str], value: f64, apply: impl FnOnce(&S)) {
-        let key = &self.definition.key;
-        if !value.is_finite() {
-            return self
-                .reporter
-                .mistake(format!("metric [{key}] only takes finite numbers"));
-        }
-        if S::KIND == Kind::Counter && value < 0.0 {
-            return self
-                .reporter
-                .mistake(format!("counter [{key}] cannot go down"));
+        if let Err(message) = self.definition.check(value) {
+            return self.reporter.mistake(message);
         }
         match self.series(labels) {
             Ok(series) => {
                 apply(&series);
                 if let Some(calls) = &self.calls {
-                    calls.add(self.call(op, labels, value));
+                    calls.add(Call::new(op, &self.definition, labels, value));
                 }
             }
-            Err(_) => self
-                .reporter
-                .mistake(format!("metric [{key}] could not add a series")),
-        }
-    }
-
-    fn call(&self, op: Op, labels: &[&str], value: f64) -> Call {
-        let values = labels.iter().map(|value| cut(value).to_owned());
-        Call {
-            op,
-            name: self.definition.key.clone(),
-            labels: self.definition.labels.iter().cloned().zip(values).collect(),
-            value,
+            Err(_) => self.reporter.mistake(format!(
+                "metric [{}] could not add a series",
+                self.definition.key
+            )),
         }
     }
 
@@ -152,16 +137,35 @@ impl<S: Series> Collector for Exported<S> {
     }
 }
 
+pub(crate) enum Target<S> {
+    Local(Arc<Instrument<S>>),
+    #[cfg(feature = "redis")]
+    Shared(Arc<SharedInstrument>),
+}
+
+impl<S> Clone for Target<S> {
+    fn clone(&self) -> Self {
+        match self {
+            Target::Local(instrument) => Target::Local(instrument.clone()),
+            #[cfg(feature = "redis")]
+            Target::Shared(instrument) => Target::Shared(instrument.clone()),
+        }
+    }
+}
+
 struct Handle<S> {
     name: Arc<str>,
-    instrument: Option<Arc<Instrument<S>>>,
+    target: Option<Target<S>>,
 }
 
 impl<S: Series> Handle<S> {
     #[track_caller]
     fn record(&self, op: Op, labels: &[&str], value: f64, apply: impl FnOnce(&S)) {
-        if let Some(instrument) = &self.instrument {
-            instrument.record(op, labels, value, apply);
+        match &self.target {
+            Some(Target::Local(instrument)) => instrument.record(op, labels, value, apply),
+            #[cfg(feature = "redis")]
+            Some(Target::Shared(instrument)) => instrument.record(op, labels, value),
+            None => {}
         }
     }
 }
@@ -170,7 +174,7 @@ impl<S> Clone for Handle<S> {
     fn clone(&self) -> Self {
         Handle {
             name: self.name.clone(),
-            instrument: self.instrument.clone(),
+            target: self.target.clone(),
         }
     }
 }
@@ -182,13 +186,10 @@ macro_rules! handle {
         pub struct $name<const N: usize>(Handle<prometheus::$name>);
 
         impl<const N: usize> $name<N> {
-            pub(crate) fn new(
-                name: &str,
-                instrument: Option<Arc<Instrument<prometheus::$name>>>,
-            ) -> Self {
+            pub(crate) fn new(name: &str, target: Option<Target<prometheus::$name>>) -> Self {
                 $name(Handle {
                     name: name.into(),
-                    instrument,
+                    target,
                 })
             }
         }

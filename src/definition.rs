@@ -82,6 +82,17 @@ impl Definition {
         self.kind == other.kind && self.labels == other.labels && self.buckets == other.buckets
     }
 
+    pub(crate) fn check(&self, value: f64) -> Result<(), String> {
+        let key = &self.key;
+        if !value.is_finite() {
+            return Err(format!("metric [{key}] only takes finite numbers"));
+        }
+        if self.kind == Kind::Counter && value < 0.0 {
+            return Err(format!("counter [{key}] cannot go down"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn local_help(&self) -> &str {
         if self.help.is_empty() {
             &self.name
@@ -107,6 +118,18 @@ pub(crate) fn is_metric_name(name: &str) -> bool {
 
 pub(crate) fn is_label_name(name: &str) -> bool {
     is_metric_name(name) && !name.contains(':') && !name.starts_with("__")
+}
+
+pub(crate) fn check_default_labels(labels: &[(String, String)], what: &str) -> Result<(), String> {
+    for (index, (name, _)) in labels.iter().enumerate() {
+        if !is_label_name(name) {
+            return Err(format!("invalid {what} name [{name}]"));
+        }
+        if labels[..index].iter().any(|(other, _)| other == name) {
+            return Err(format!("{what} [{name}] is set twice"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn are_buckets(buckets: &[f64]) -> bool {

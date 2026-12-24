@@ -14,6 +14,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: sha256sum --check SHA256SUMS
+        working-directory: tests/fixtures
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --all-features --locked -- -D warnings
       - run: cargo test --locked
@@ -28,12 +30,36 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --release --locked
 
+  redis:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image: ['redis:6-alpine', 'redis:7-alpine', 'redis:8-alpine', 'valkey/valkey:8-alpine']
+    name: ${{ matrix.image }}
+    services:
+      redis:
+        image: ${{ matrix.image }}
+        ports: ['6379:6379']
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --all-features --locked
+
   minimum:
     runs-on: ubuntu-latest
+    services:
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+    env:
+      REDIS_URL: redis://127.0.0.1:6379
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install 1.88 --profile minimal
-      - run: cargo +1.88 test --locked
+      - run: cargo +1.88 test --all-features --locked
 
   macos:
     runs-on: ubuntu-latest

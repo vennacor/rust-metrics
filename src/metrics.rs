@@ -6,10 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use prometheus::proto::MetricType;
 use prometheus::{Registry, TextEncoder};
 
-use crate::definition::{Definition, are_buckets, cut, is_label_name, is_metric_name};
+#[cfg(feature = "redis")]
+use crate::definition::Kind;
+use crate::definition::{Definition, are_buckets, check_default_labels, cut, is_metric_name};
 use crate::fake::{Calls, Fake};
-use crate::handles::{Counter, Exported, Gauge, Histogram, Instrument, Series};
+use crate::handles::{Counter, Exported, Gauge, Histogram, Instrument, Series, Target};
 use crate::report::Reporter;
+#[cfg(feature = "redis")]
+use crate::shared::{Guard, Shared, SharedInstrument};
 
 /// The content type of the text that [`Metrics::render`] returns.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4";
@@ -40,10 +44,12 @@ pub struct Builder {
     registry: Registry,
     strict: bool,
     calls: Option<Arc<Calls>>,
+    #[cfg(feature = "redis")]
+    shared: Option<Shared>,
 }
 
 impl Builder {
-    /// Adds a label with a fixed value to every metric.
+    /// Adds a label with a fixed value to every local metric.
     pub fn default_label(mut self, name: &str, value: &str) -> Self {
         self.defaults.push((name.to_owned(), cut(value).to_owned()));
         self
@@ -82,36 +88,38 @@ impl Builder {
         self
     }
 
+    /// Sets where shared metrics are stored and what they are called.
+    #[cfg(feature = "redis")]
+    pub fn shared(mut self, shared: Shared) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
     /// Checks the settings and returns the [`Metrics`].
     pub fn build(self) -> Result<Metrics, Error> {
         if !self.namespace.is_empty() && !is_metric_name(&self.namespace) {
             return Err(Error(format!("invalid namespace [{}]", self.namespace)));
         }
-        for (index, (name, _)) in self.defaults.iter().enumerate() {
-            if !is_label_name(name) {
-                return Err(Error(format!("invalid default label name [{name}]")));
-            }
-            if self.defaults[..index]
-                .iter()
-                .any(|(other, _)| other == name)
-            {
-                return Err(Error(format!("default label [{name}] is set twice")));
-            }
-        }
+        check_default_labels(&self.defaults, "default label").map_err(Error)?;
         if !are_buckets(&self.buckets) {
             return Err(Error(
                 "the default buckets must be finite and ascending".to_owned(),
             ));
         }
+        #[cfg(feature = "redis")]
+        let shared = self.shared.map(Shared::check).transpose().map_err(Error)?;
         if self.process_metrics {
             add_process_metrics(&self.registry)?;
         }
+        let reporter = Arc::new(Reporter::new(self.strict));
         Ok(Metrics(Arc::new(Inner {
             namespace: self.namespace,
             defaults: self.defaults,
             buckets: self.buckets,
             registry: self.registry,
-            reporter: Arc::new(Reporter::new(self.strict)),
+            #[cfg(feature = "redis")]
+            shared: shared.map(|store| Arc::new(Guard::new(store, reporter.clone()))),
+            reporter,
             instruments: Mutex::default(),
             defining: Mutex::default(),
             calls: self.calls,
@@ -173,6 +181,8 @@ struct Inner {
     instruments: Mutex<HashMap<String, Defined>>,
     defining: Mutex<()>,
     calls: Option<Arc<Calls>>,
+    #[cfg(feature = "redis")]
+    shared: Option<Arc<Guard>>,
 }
 
 struct Defined {
@@ -185,8 +195,8 @@ struct Defined {
 pub struct Metrics(Arc<Inner>);
 
 impl Metrics {
-    /// Starts the settings. The namespace is put before every metric name with an underscore; an
-    /// empty one leaves names as they are.
+    /// Starts the settings. The namespace is put before the name of every local metric with an
+    /// underscore; an empty one leaves names as they are.
     pub fn builder(namespace: &str) -> Builder {
         Builder {
             namespace: namespace.to_owned(),
@@ -196,6 +206,8 @@ impl Metrics {
             registry: Registry::new(),
             strict: cfg!(debug_assertions),
             calls: None,
+            #[cfg(feature = "redis")]
+            shared: None,
         }
     }
 
@@ -232,12 +244,37 @@ impl Metrics {
         labels: [&str; N],
         buckets: &[f64],
     ) -> Histogram<N> {
-        let buckets = if buckets.is_empty() {
-            &self.0.buckets
-        } else {
-            buckets
-        };
+        let buckets = self.0.buckets_or_default(buckets);
         Histogram::new(name, self.define(name, help, &labels, buckets))
+    }
+
+    /// Defines a counter that adds up in Redis, or returns the one already defined this way.
+    #[cfg(feature = "redis")]
+    #[track_caller]
+    pub fn shared_counter<const N: usize>(
+        &self,
+        name: &str,
+        help: &str,
+        labels: [&str; N],
+    ) -> Counter<N> {
+        let target = self.define_shared(Kind::Counter, name, help, &labels, &[]);
+        Counter::new(name, target)
+    }
+
+    /// Defines a histogram that adds up in Redis, or returns the one already defined this way. An
+    /// empty list of buckets means the default buckets.
+    #[cfg(feature = "redis")]
+    #[track_caller]
+    pub fn shared_histogram<const N: usize>(
+        &self,
+        name: &str,
+        help: &str,
+        labels: [&str; N],
+        buckets: &[f64],
+    ) -> Histogram<N> {
+        let buckets = self.0.buckets_or_default(buckets);
+        let target = self.define_shared(Kind::Histogram, name, help, &labels, buckets);
+        Histogram::new(name, target)
     }
 
     /// Returns all metrics in the Prometheus text format. It fails only when the app's own registry
@@ -257,8 +294,19 @@ impl Metrics {
             .map_err(|_| Error("the registry holds a metric without a name".to_owned()))
     }
 
-    /// Does nothing yet: everything recorded so far is already in [`Metrics::render`].
-    pub fn flush(&self) {}
+    /// Sends the shared values recorded so far, and waits for that at most one second. Local
+    /// metrics need no flush.
+    pub fn flush(&self) {
+        #[cfg(feature = "redis")]
+        if let Some(shared) = &self.0.shared {
+            shared.flush();
+        }
+    }
+
+    #[cfg(all(test, feature = "redis"))]
+    pub(crate) fn guard(&self) -> &Guard {
+        self.0.shared.as_ref().unwrap()
+    }
 
     pub(crate) fn label_names(&self, name: &str) -> Option<Vec<String>> {
         self.0
@@ -274,9 +322,28 @@ impl Metrics {
         help: &str,
         labels: &[&str],
         buckets: &[f64],
-    ) -> Option<Arc<Instrument<S>>> {
-        match self.0.find_or_add(name, help, labels, buckets) {
-            Ok(instrument) => Some(instrument),
+    ) -> Option<Target<S>> {
+        match self.0.local(name, help, labels, buckets) {
+            Ok(instrument) => Some(Target::Local(instrument)),
+            Err(message) => {
+                self.0.reporter.mistake(message);
+                None
+            }
+        }
+    }
+
+    #[cfg(feature = "redis")]
+    #[track_caller]
+    fn define_shared<S>(
+        &self,
+        kind: Kind,
+        name: &str,
+        help: &str,
+        labels: &[&str],
+        buckets: &[f64],
+    ) -> Option<Target<S>> {
+        match self.0.shared(kind, name, help, labels, buckets) {
+            Ok(instrument) => Some(Target::Shared(instrument)),
             Err(message) => {
                 self.0.reporter.mistake(message);
                 None
@@ -292,7 +359,15 @@ impl fmt::Debug for Metrics {
 }
 
 impl Inner {
-    fn find_or_add<S: Series>(
+    fn buckets_or_default<'a>(&'a self, buckets: &'a [f64]) -> &'a [f64] {
+        if buckets.is_empty() {
+            &self.buckets
+        } else {
+            buckets
+        }
+    }
+
+    fn local<S: Series>(
         &self,
         name: &str,
         help: &str,
@@ -308,6 +383,63 @@ impl Inner {
             &self.defaults,
             buckets.to_vec(),
         )?;
+        self.find_or_add(name, definition, |definition| {
+            let reporter = self.reporter.clone();
+            let instrument = Instrument::new(definition, reporter, self.calls.clone())
+                .map_err(|_| format!("metric [{name}] could not be created"))?;
+            let instrument = Arc::new(instrument);
+            self.registry
+                .register(Box::new(Exported(instrument.clone())))
+                .map_err(|_| {
+                    format!("the registry already has a metric with the name of [{name}]")
+                })?;
+            Ok(instrument)
+        })
+    }
+
+    #[cfg(feature = "redis")]
+    fn shared(
+        &self,
+        kind: Kind,
+        name: &str,
+        help: &str,
+        labels: &[&str],
+        buckets: &[f64],
+    ) -> Result<Arc<SharedInstrument>, String> {
+        let define = |namespace: &str, defaults: &[_]| {
+            Definition::new(
+                kind,
+                namespace,
+                name,
+                help,
+                labels,
+                defaults,
+                buckets.to_vec(),
+            )
+        };
+        if let Some(calls) = &self.calls {
+            return self.find_or_add(name, define("", &[])?, |definition| {
+                let reporter = self.reporter.clone();
+                let instrument = SharedInstrument::fake(definition, reporter, calls.clone());
+                Ok(Arc::new(instrument))
+            });
+        }
+        let guard = self.shared.as_ref().ok_or_else(|| {
+            format!("metric [{name}] is shared, but the builder has no shared settings")
+        })?;
+        let store = guard.store();
+        let definition = define(&store.namespace, &store.defaults)?;
+        self.find_or_add(name, definition, |definition| {
+            Ok(Arc::new(SharedInstrument::stored(definition, guard)))
+        })
+    }
+
+    fn find_or_add<T: Any + Send + Sync>(
+        &self,
+        name: &str,
+        definition: Definition,
+        create: impl FnOnce(Definition) -> Result<Arc<T>, String>,
+    ) -> Result<Arc<T>, String> {
         if let Some(found) = self.find(name, &definition) {
             return found;
         }
@@ -317,13 +449,7 @@ impl Inner {
         if let Some(found) = self.find(name, &definition) {
             return found;
         }
-        let reporter = self.reporter.clone();
-        let instrument = Instrument::new(definition.clone(), reporter, self.calls.clone())
-            .map_err(|_| format!("metric [{name}] could not be created"))?;
-        let instrument = Arc::new(instrument);
-        self.registry
-            .register(Box::new(Exported(instrument.clone())))
-            .map_err(|_| format!("the registry already has a metric with the name of [{name}]"))?;
+        let instrument = create(definition.clone())?;
         self.instruments().insert(
             name.to_owned(),
             Defined {
@@ -334,11 +460,11 @@ impl Inner {
         Ok(instrument)
     }
 
-    fn find<S: Series>(
+    fn find<T: Any + Send + Sync>(
         &self,
         name: &str,
         definition: &Definition,
-    ) -> Option<Result<Arc<Instrument<S>>, String>> {
+    ) -> Option<Result<Arc<T>, String>> {
         let instruments = self.instruments();
         let defined = instruments.get(name)?;
         let same = defined.definition.matches(definition);

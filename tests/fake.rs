@@ -255,3 +255,38 @@ fn keeps_what_clones_record_on_other_threads() {
     });
     fake.assert_incremented_by("jobs_total", &[], 8.0);
 }
+
+#[cfg(feature = "redis")]
+#[test]
+fn keeps_what_shared_metrics_record() {
+    let fake = Metrics::fake();
+    let metrics = fake.metrics();
+    let jobs = metrics.shared_counter("jobs_total", "Jobs", ["queue"]);
+    let seconds = metrics.shared_histogram("seconds", "Seconds", [], &[]);
+    fake.assert_nothing_recorded();
+    jobs.inc_by(["mail"], 2.0);
+    seconds.observe([], 0.5);
+    seconds.time([], || ());
+    metrics.flush();
+    fake.assert_incremented_by("jobs_total", &[("queue", "mail")], 2.0);
+    fake.assert_observed_times("seconds", &[], 2);
+    assert_eq!(metrics.render().unwrap(), "");
+    fails("counter [jobs_total] cannot go down", || {
+        jobs.inc_by(["mail"], -1.0);
+    });
+}
+
+#[cfg(feature = "redis")]
+#[test]
+fn a_name_is_either_local_or_shared() {
+    let fake = Metrics::fake();
+    let metrics = fake.metrics();
+    metrics.counter("jobs_total", "Jobs", []);
+    fails("metric [jobs_total] is already defined differently", || {
+        metrics.shared_counter("jobs_total", "Jobs", []);
+    });
+    metrics.shared_histogram("seconds", "Seconds", [], &[]);
+    fails("metric [seconds] is already defined differently", || {
+        metrics.histogram("seconds", "Seconds", [], &[]);
+    });
+}
