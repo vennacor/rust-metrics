@@ -182,6 +182,9 @@ definition of a name that differs from the first.
 invalid namespace, default label or default buckets, or if your registry already has some but not
 all of the process metrics' names.
 
+Your app needs a `tracing` subscriber, such as `tracing-subscriber`, or you will not see any report. An
+app that uses `log` can turn on the `log` feature of `tracing` instead.
+
 ## Process metrics
 
 `process_metrics()` adds the memory, CPU, thread and file descriptor metrics of the process. Their
@@ -244,6 +247,10 @@ fake.assert_incremented_by("jobs_total", &[("queue", "mail")], 1.0);
 
 Give names without the namespace. Give any of the metric's labels, or `&[]` to match every series. An
 assertion about a metric or label that does not exist fails.
+
+## Demo
+
+[`demo/`](demo/README.md) is a Django shop and a Rust worker that add up one counter through Redis.
 
 ## License
 
