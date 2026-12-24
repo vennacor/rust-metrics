@@ -84,8 +84,8 @@ definition of a name that differs from the first.
   nothing. Each message is reported at most once an hour.
 
 `strict(true)` or `strict(false)` on the builder overrides this. `build()` returns an error for an
-invalid namespace, default label or default buckets, or if your registry has another metric with the
-name of a process metric.
+invalid namespace, default label or default buckets, or if your registry already has some but not
+all of the process metrics' names.
 
 ## Process metrics
 

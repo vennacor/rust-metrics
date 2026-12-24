@@ -60,7 +60,8 @@ impl Builder {
 
     /// Adds the memory, CPU, thread and file descriptor metrics of this process, without the
     /// namespace. They exist only on Linux; elsewhere this does nothing.
-    /// [`Builder::build`] fails if the registry has another metric with the name of one of them.
+    /// A registry that already has all of them keeps its own. If it has only some of the names,
+    /// [`Builder::build`] fails, and the registry may refuse some of the others from then on.
     pub fn process_metrics(mut self) -> Self {
         self.process_metrics = true;
         self
@@ -120,22 +121,42 @@ impl Builder {
 
 #[cfg(target_os = "linux")]
 fn add_process_metrics(registry: &Registry) -> Result<(), Error> {
+    use prometheus::Error::AlreadyReg;
+    use prometheus::core::{Collector, Desc};
     use prometheus::process_collector::ProcessCollector;
+    use prometheus::proto::MetricFamily;
 
-    static ADDING: Mutex<()> = Mutex::new(());
-    let _adding = ADDING.lock().unwrap_or_else(PoisonError::into_inner);
+    // A registry never accepts this. It answers `AlreadyReg` only if the name is taken.
+    struct Twice(Desc);
 
-    let register = || registry.register(Box::new(ProcessCollector::for_self()));
-    if register().is_ok() {
-        return Ok(());
+    impl Collector for Twice {
+        fn desc(&self) -> Vec<&Desc> {
+            vec![&self.0, &self.0]
+        }
+
+        fn collect(&self) -> Vec<MetricFamily> {
+            Vec::new()
+        }
     }
-    // `AlreadyReg` does not tell a present collector from a single taken name; `unregister` does.
-    registry
-        .unregister(Box::new(ProcessCollector::for_self()))
-        .and_then(|()| register())
-        .map_err(|_| {
-            Error("the registry has another metric with the name of a process metric".to_owned())
-        })
+
+    let is_taken = |desc: &Desc| {
+        let answer = registry.register(Box::new(Twice(desc.clone())));
+        matches!(answer, Err(AlreadyReg))
+    };
+    match registry.register(Box::new(ProcessCollector::for_self())) {
+        Ok(()) => Ok(()),
+        Err(AlreadyReg)
+            if ProcessCollector::for_self()
+                .desc()
+                .into_iter()
+                .all(is_taken) =>
+        {
+            Ok(())
+        }
+        Err(_) => Err(Error(
+            "the registry has another metric with the name of a process metric".to_owned(),
+        )),
+    }
 }
 
 #[cfg(not(target_os = "linux"))]

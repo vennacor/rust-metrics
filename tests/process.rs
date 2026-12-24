@@ -1,7 +1,9 @@
 #![cfg(target_os = "linux")]
 
 use vennacor_metrics::Metrics;
+use vennacor_metrics::prometheus::core::{Collector, Desc};
 use vennacor_metrics::prometheus::process_collector::ProcessCollector;
+use vennacor_metrics::prometheus::proto::MetricFamily;
 use vennacor_metrics::prometheus::{Gauge, Registry};
 
 fn samples(text: &str, name: &str) -> usize {
@@ -41,11 +43,42 @@ fn refuses_a_registry_with_another_metric_of_a_process_metrics_name() {
     let threads = Gauge::new("process_threads", "Threads").unwrap();
     registry.register(Box::new(threads)).unwrap();
     let refused = Metrics::builder("app")
-        .registry(registry)
+        .registry(registry.clone())
         .process_metrics()
         .build();
 
     assert!(refused.is_err());
+    assert_eq!(registry.gather().len(), 1);
+}
+
+struct Own(Vec<Gauge>);
+
+impl Collector for Own {
+    fn desc(&self) -> Vec<&Desc> {
+        self.0.iter().flat_map(Collector::desc).collect()
+    }
+
+    fn collect(&self) -> Vec<MetricFamily> {
+        self.0.iter().flat_map(Collector::collect).collect()
+    }
+}
+
+#[test]
+fn keeps_the_apps_own_collector_of_all_process_metrics() {
+    let process = ProcessCollector::for_self();
+    let names = process.desc().into_iter().map(|desc| &desc.fq_name);
+    let own = names.map(|name| Gauge::new(name, "Own").unwrap()).collect();
+    let registry = Registry::new();
+    registry.register(Box::new(Own(own))).unwrap();
+    Metrics::builder("app")
+        .registry(registry.clone())
+        .process_metrics()
+        .build()
+        .unwrap();
+
+    let families = registry.gather();
+    assert_eq!(families.len(), 7);
+    assert!(families.iter().all(|family| family.help() == "Own"));
 }
 
 #[test]
