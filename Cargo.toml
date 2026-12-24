@@ -8,6 +8,13 @@ repository = "https://github.com/vennacor/rust-metrics"
 license = "MIT"
 publish = false
 
+[features]
+redis = ["dep:redis"]
+
 [dependencies]
 prometheus = { version = "0.14", default-features = false, features = ["process"] }
+redis = { version = "1.8", default-features = false, features = ["script"], optional = true }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+serde_json = { version = "1", features = ["float_roundtrip"] }

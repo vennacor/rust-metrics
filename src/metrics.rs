@@ -6,10 +6,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use prometheus::proto::MetricType;
 use prometheus::{Registry, TextEncoder};
 
-use crate::definition::{Definition, are_buckets, cut, is_label_name, is_metric_name};
+use crate::definition::{Definition, are_buckets, check_default_labels, cut, is_metric_name};
 use crate::fake::{Calls, Fake};
 use crate::handles::{Counter, Exported, Gauge, Histogram, Instrument, Series};
 use crate::report::Reporter;
+#[cfg(feature = "redis")]
+use crate::shared::{Shared, Store};
 
 /// The content type of the text that [`Metrics::render`] returns.
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4";
@@ -40,6 +42,8 @@ pub struct Builder {
     registry: Registry,
     strict: bool,
     calls: Option<Arc<Calls>>,
+    #[cfg(feature = "redis")]
+    shared: Option<Shared>,
 }
 
 impl Builder {
@@ -82,27 +86,26 @@ impl Builder {
         self
     }
 
+    /// Sets where shared metrics are stored and what they are called.
+    #[cfg(feature = "redis")]
+    pub fn shared(mut self, shared: Shared) -> Self {
+        self.shared = Some(shared);
+        self
+    }
+
     /// Checks the settings and returns the [`Metrics`].
     pub fn build(self) -> Result<Metrics, Error> {
         if !self.namespace.is_empty() && !is_metric_name(&self.namespace) {
             return Err(Error(format!("invalid namespace [{}]", self.namespace)));
         }
-        for (index, (name, _)) in self.defaults.iter().enumerate() {
-            if !is_label_name(name) {
-                return Err(Error(format!("invalid default label name [{name}]")));
-            }
-            if self.defaults[..index]
-                .iter()
-                .any(|(other, _)| other == name)
-            {
-                return Err(Error(format!("default label [{name}] is set twice")));
-            }
-        }
+        check_default_labels(&self.defaults, "default label").map_err(Error)?;
         if !are_buckets(&self.buckets) {
             return Err(Error(
                 "the default buckets must be finite and ascending".to_owned(),
             ));
         }
+        #[cfg(feature = "redis")]
+        let shared = self.shared.map(Shared::check).transpose().map_err(Error)?;
         if self.process_metrics {
             add_process_metrics(&self.registry)?;
         }
@@ -115,6 +118,8 @@ impl Builder {
             instruments: Mutex::default(),
             defining: Mutex::default(),
             calls: self.calls,
+            #[cfg(feature = "redis")]
+            shared,
         })))
     }
 }
@@ -173,6 +178,9 @@ struct Inner {
     instruments: Mutex<HashMap<String, Defined>>,
     defining: Mutex<()>,
     calls: Option<Arc<Calls>>,
+    #[cfg(feature = "redis")]
+    #[cfg_attr(not(test), expect(dead_code))]
+    shared: Option<Store>,
 }
 
 struct Defined {
@@ -196,6 +204,8 @@ impl Metrics {
             registry: Registry::new(),
             strict: cfg!(debug_assertions),
             calls: None,
+            #[cfg(feature = "redis")]
+            shared: None,
         }
     }
 
@@ -259,6 +269,11 @@ impl Metrics {
 
     /// Does nothing yet: everything recorded so far is already in [`Metrics::render`].
     pub fn flush(&self) {}
+
+    #[cfg(all(test, feature = "redis"))]
+    pub(crate) fn store(&self) -> Option<&Store> {
+        self.0.shared.as_ref()
+    }
 
     pub(crate) fn label_names(&self, name: &str) -> Option<Vec<String>> {
         self.0

@@ -109,6 +109,18 @@ pub(crate) fn is_label_name(name: &str) -> bool {
     is_metric_name(name) && !name.contains(':') && !name.starts_with("__")
 }
 
+pub(crate) fn check_default_labels(labels: &[(String, String)], what: &str) -> Result<(), String> {
+    for (index, (name, _)) in labels.iter().enumerate() {
+        if !is_label_name(name) {
+            return Err(format!("invalid {what} name [{name}]"));
+        }
+        if labels[..index].iter().any(|(other, _)| other == name) {
+            return Err(format!("{what} [{name}] is set twice"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn are_buckets(buckets: &[f64]) -> bool {
     buckets.iter().all(|bound| bound.is_finite()) && buckets.is_sorted_by(|a, b| a < b)
 }
